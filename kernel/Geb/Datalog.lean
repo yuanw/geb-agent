@@ -1,9 +1,11 @@
 namespace Geb
 
 inductive Layer where
-  | codeIndex
-  | projectKnowledge
-  | sessionOverlay
+  | codeIndex        -- Layer 1a: shared immutable Base DB for a commit SHA
+  | codeOverlay      -- Layer 1b: worktree-local dirty files (shadows codeIndex by path)
+  | projectKnowledge -- Layer 2a: shared promoted repo knowledge
+  | worktreeOverlay  -- Layer 2b: worktree-local observations, outcomes, unpromoted facts
+  | sessionOverlay   -- Layer 3: ephemeral in-memory / speculative overlay
   deriving Repr, BEq, DecidableEq
 
 /-- Versioned Glean-inspired facts across `code.1`, `world.1`, `agent.1`, and `plan.1`. -/
@@ -23,10 +25,12 @@ structure FactDelta where
   assertions : List Fact
   deriving Repr, BEq
 
-/-- Three-layer stacked database (plus optional speculative overlays on top). -/
+/-- Stacked Glean-style database supporting shared commit Base DB + worktree overlays. -/
 structure FactStore where
   codeIndex : List Fact := []
+  codeOverlay : List Fact := []
   projectKnowledge : List Fact := []
+  worktreeOverlay : List Fact := []
   overlays : List (List Fact) := [[]]
   deriving Repr
 
@@ -41,14 +45,26 @@ def FactStore.popOverlay (db : FactStore) : FactStore :=
 def FactStore.applyDelta (db : FactStore) (delta : FactDelta) : FactStore :=
   match delta.layer with
   | .codeIndex => { db with codeIndex := db.codeIndex ++ delta.assertions }
+  | .codeOverlay => { db with codeOverlay := db.codeOverlay ++ delta.assertions }
   | .projectKnowledge => { db with projectKnowledge := db.projectKnowledge ++ delta.assertions }
+  | .worktreeOverlay => { db with worktreeOverlay := db.worktreeOverlay ++ delta.assertions }
   | .sessionOverlay =>
       match db.overlays with
       | [] => { db with overlays := [delta.assertions] }
       | top :: rest => { db with overlays := (top ++ delta.assertions) :: rest }
 
+/-- Glean-style unit exclusion: `codeOverlay` `code/file` facts shadow `codeIndex` for the same path. -/
+def FactStore.effectiveCodeFacts (db : FactStore) : List Fact :=
+  let shadowedPaths : List String := db.codeOverlay.filterMap fun
+    | .codeFile p _ _ => some p
+    | _ => none
+  let baseFiltered := db.codeIndex.filter fun
+    | .codeFile p _ _ => !(shadowedPaths.contains p)
+    | _ => true
+  baseFiltered ++ db.codeOverlay
+
 def FactStore.allFacts (db : FactStore) : List Fact :=
-  db.codeIndex ++ db.projectKnowledge ++ db.overlays.flatten
+  db.effectiveCodeFacts ++ db.projectKnowledge ++ db.worktreeOverlay ++ db.overlays.flatten
 
 structure StaleInvariant where
   id : String

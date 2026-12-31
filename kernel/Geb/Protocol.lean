@@ -21,7 +21,9 @@ private def parseEffect (s : String) : Except String Effect :=
 private def parseLayer (s : String) : Except String Layer :=
   match s with
   | "codeIndex" => .ok .codeIndex
+  | "codeOverlay" => .ok .codeOverlay
   | "projectKnowledge" => .ok .projectKnowledge
+  | "worktreeOverlay" => .ok .worktreeOverlay
   | "sessionOverlay" => .ok .sessionOverlay
   | other => .error s!"Unknown layer: {other}"
 

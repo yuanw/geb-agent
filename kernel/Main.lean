@@ -104,6 +104,16 @@ private def runTests : IO Unit := do
   assertTrue "disputedAssumptions flags falsified invariant"
     ((disputedAssumptions db2).any (·.assumptionId == "inv-auth"))
 
+  -- 6b. Worktree codeOverlay shadows base codeIndex by path without mutating Base DB
+  let db3 := db2.applyDelta {
+    layer := .codeOverlay
+    assertions := [.codeFile "src/auth.lisp" "sha-dirty-wt2" "lisp"]
+  }
+  assertTrue "codeOverlay dirty edit marks base invariant stale in this worktree"
+    ((staleInvariants db3).any (·.id == "inv-auth"))
+  assertTrue "base db2 remains unaffected (isolated across worktrees)"
+    ((activeInvariants db2).any (·.id == "inv-auth"))
+
   -- 7. JSON-lines RPC round-trip
   let (dbRpc1, respPing) := handleRpcLine {} "{\"op\":\"ping\"}"
   assertTrue "rpc ping returns ok" ((respPing.splitOn "\"ok\":true").length > 1)

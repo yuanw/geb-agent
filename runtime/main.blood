@@ -200,6 +200,10 @@ pub fn main() needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std
         let (ok2, trace2) = run_eval_rollback_loop(args[1], std.path.join(args[2], "e2"), base_url, model)?
         let (ok3, trace3) = run_eval_context_projection(args[1], std.path.join(args[2], "e3"), base_url, model)?
         std.sys.Stdio.write_out("$trace1$trace2$trace3\nsummary: eval1=$ok1 eval2=$ok2 eval3=$ok3\n")?
+    } else if args.len() >= 2 && args[0] == "worktree-info" {
+        let id = resolve_git_identity(args[1])
+        let out = "is_git=${id.is_git}\nrepo_slug=${id.repo_slug}\nworktree_slug=${id.worktree_slug}\nhead_sha=${id.head_sha}\nshared_facts=${repo_shared_facts_path(id)}\nworktree_overlay=${worktree_overlay_facts_path(id)}\nbase_index=${commit_base_index_path(id)}\ndirty_index=${worktree_dirty_index_path(id)}\n"
+        std.sys.Stdio.write_out(out)?
     } else {
         std.sys.Stdio.write_out(banner())?
     }

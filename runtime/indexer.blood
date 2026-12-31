@@ -161,3 +161,58 @@ pub fn index_workspace(root_dir: str) -> Vec<str>
 
     facts
 }
+
+/// Load the shared immutable Layer 1a Base DB for `id.head_sha`, or build and cache it once.
+pub fn load_or_build_base_index(work_dir: str, id: GitIdentity) -> Vec<str>
+    needs { std.sys.Env, std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let cache_dir = commit_base_index_dir(id)
+    let cache_path = commit_base_index_path(id)
+    if std.sys.Fs.exists(cache_path)? {
+        return load_facts_jsonl(cache_path)?
+    }
+    let facts = index_workspace(work_dir)?
+    std.sys.Fs.make_dir_all(cache_dir)?
+    std.sys.write_text(cache_path, std.text.join(facts, "\n"))?
+    facts
+}
+
+/// Layer 1b incremental indexer: runs `git status --porcelain` and emits `code/file` facts
+/// ONLY for dirty/untracked files in this worktree (shadowing Layer 1a in Lean 4 `FactStore`).
+pub fn index_dirty_files(work_dir: str) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let base = std.sys.command("git")
+    let cmd = std.sys.Command {
+        args: ["status", "--porcelain"],
+        cwd: work_dir.clone(),
+        ..base
+    }
+    let stdout = try {
+        let out = std.sys.Process.run(cmd)?
+        out.stdout
+    } catch {
+        _ => return []
+    }
+
+    let facts: Vec<str> = []
+    for line in stdout.lines() {
+        if line.len() <= 3 {
+            continue
+        }
+        let rel_path = line[3..line.len()].trim()
+        let lang = detect_lang(rel_path)
+        if lang.is_empty() {
+            continue
+        }
+        let full_path = std.path.join(work_dir, rel_path)
+        if std.sys.Fs.exists(full_path)? {
+            let content = std.sys.Fs.read_text(full_path)?
+            let hash = content_hash(content)
+            facts.push(json_code_file(rel_path, hash, lang))
+        }
+    }
+    facts
+}

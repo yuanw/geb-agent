@@ -89,3 +89,106 @@ pub fn project_cache_dir(work_dir: str) -> str needs { std.sys.Env } {
 pub fn project_code_index_path(work_dir: str) -> str needs { std.sys.Env } {
     std.path.join(project_cache_dir(work_dir), "code-index.jsonl")
 }
+
+/// Glean-style git worktree identity:
+/// - `repo_slug` is keyed by `git rev-parse --git-common-dir` (shared across ALL worktrees).
+/// - `worktree_slug` is keyed by `git rev-parse --show-toplevel` (unique per worktree).
+/// - `head_sha` is keyed by `git rev-parse HEAD` (immutable shared Base DB key).
+pub struct GitIdentity {
+    pub is_git: bool,
+    pub repo_slug: str,
+    pub worktree_slug: str,
+    pub head_sha: str,
+}
+
+priv fn git_rev_parse(work_dir: str, args: Vec<str>) -> Option<str>
+    needs { std.sys.Process }
+{
+    let full_args: Vec<str> = ["rev-parse"]
+    for a in args {
+        full_args.push(a.clone())
+    }
+    let base = std.sys.command("git")
+    let cmd = std.sys.Command {
+        args: full_args,
+        cwd: work_dir.clone(),
+        ..base
+    }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        let s = out.stdout.trim()
+        if s.is_empty() { .None } else { .Some(s) }
+    } catch {
+        _ => .None
+    }
+}
+
+/// Resolve `GitIdentity` for `work_dir` (falls back gracefully for non-git directories).
+pub fn resolve_git_identity(work_dir: str) -> GitIdentity
+    needs { std.sys.Process }
+{
+    let common = git_rev_parse(work_dir, ["--path-format=absolute", "--git-common-dir"])
+    let toplevel = git_rev_parse(work_dir, ["--show-toplevel"])
+    let head = git_rev_parse(work_dir, ["HEAD"]) ?? "unborn"
+
+    if common is .Some(common_raw) && toplevel is .Some(top_raw) {
+        let common_abs = std.path.normalize(common_raw)
+        let repo_root = if common_abs.ends_with("/.git") {
+            common_abs[0..common_abs.len() - 5].clone()
+        } else {
+            common_abs.clone()
+        }
+        GitIdentity {
+            is_git: true,
+            repo_slug: project_slug(repo_root),
+            worktree_slug: project_slug(top_raw),
+            head_sha: head,
+        }
+    } else {
+        let slug = project_slug(work_dir)
+        GitIdentity {
+            is_git: false,
+            repo_slug: slug.clone(),
+            worktree_slug: slug,
+            head_sha: "no-git",
+        }
+    }
+}
+
+/// Layer 2a: shared promoted repo knowledge across all worktrees.
+pub fn repo_shared_facts_dir(id: GitIdentity) -> str needs { std.sys.Env } {
+    std.path.join(geb_data_dir(), std.path.join("repos", id.repo_slug))
+}
+
+pub fn repo_shared_facts_path(id: GitIdentity) -> str needs { std.sys.Env } {
+    std.path.join(repo_shared_facts_dir(id), "facts.jsonl")
+}
+
+/// Layer 2b: worktree-local epistemic overlay (isolated per worktree).
+pub fn worktree_overlay_dir(id: GitIdentity) -> str needs { std.sys.Env } {
+    std.path.join(repo_shared_facts_dir(id), std.path.join("worktrees", id.worktree_slug))
+}
+
+pub fn worktree_overlay_facts_path(id: GitIdentity) -> str needs { std.sys.Env } {
+    std.path.join(worktree_overlay_dir(id), "overlay.jsonl")
+}
+
+/// Layer 1a: shared immutable Base DB code index for a commit SHA.
+pub fn commit_base_index_dir(id: GitIdentity) -> str needs { std.sys.Env } {
+    let repo_cache = std.path.join(geb_cache_dir(), std.path.join("repos", id.repo_slug))
+    std.path.join(repo_cache, std.path.join("commits", id.head_sha))
+}
+
+pub fn commit_base_index_path(id: GitIdentity) -> str needs { std.sys.Env } {
+    std.path.join(commit_base_index_dir(id), "code-index.jsonl")
+}
+
+/// Layer 1b: incremental dirty-file index overlay for a specific worktree.
+pub fn worktree_dirty_index_dir(id: GitIdentity) -> str needs { std.sys.Env } {
+    let repo_cache = std.path.join(geb_cache_dir(), std.path.join("repos", id.repo_slug))
+    std.path.join(repo_cache, std.path.join("worktrees", id.worktree_slug))
+}
+
+pub fn worktree_dirty_index_path(id: GitIdentity) -> str needs { std.sys.Env } {
+    std.path.join(worktree_dirty_index_dir(id), "dirty-index.jsonl")
+}

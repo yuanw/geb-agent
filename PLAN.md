@@ -11,9 +11,16 @@ Most LLM agent harnesses are untyped imperative environments where a model emits
 - **agent-cat** (`jwiegley/agent-cat`): typed, compositional agent semantics with formal invariants.
 
 ### Core Architecture Split
-- **Lean 4 (`kernel/`):** Pure, verified core — Action DSL AST, effect-row + affine-witness typechecker, versioned Datalog schema & stratified evaluator, and machine-checked safety theorems.
-- **Blood (`runtime/`):** Fast native effectful runtime — real-world handlers with `needs { ... }`, `fails { ... }`, and `provide { ... }` for dry-run/sandboxed execution, structured concurrency for observation probes, and `with-transaction` rollback orchestration.
+- **Lean 4 (`kernel/`):** Pure, verified core — Action DSL AST, effect-row + affine-witness typechecker, versioned Datalog schema & stratified evaluator with Glean-style stacked overlays and file-level shadowing, and machine-checked safety theorems.
+- **Blood (`runtime/`):** Fast native effectful runtime — real-world handlers with `needs { ... }`, `fails { ... }`, and `provide { ... }` for dry-run/sandboxed execution, XDG + `git worktree` stacked storage, structured concurrency for observation probes, and `with-transaction` rollback orchestration.
 - **Emacs / Org-mode (`emacs/`):** Human-in-the-loop control plane for inspecting plans, editing expectations, and approving `WAITING` transactions.
+
+### Key Requirement: Glean-Style `git worktree` Stacked Databases
+Parallel agents and branches operate in separate `git worktree`s without duplicating indexes or corrupting each other's beliefs:
+- **Shared Base Code Index (Layer 1a):** Immutable `commits/<head-sha>/code-index.jsonl` under `$XDG_CACHE_HOME/geb/repos/<repo-slug>/` (keyed by `git rev-parse --git-common-dir`), reused across every worktree on the same `HEAD`.
+- **Incremental Dirty Overlay (Layer 1b):** `worktrees/<wt-slug>/dirty-index.jsonl` indexes only dirty/untracked files (`git status --porcelain`) and **shadows** Layer 1a `code/file` facts by `path` in Lean 4's `FactStore`.
+- **Shared Project Knowledge (Layer 2a):** `repos/<repo-slug>/facts.jsonl` under `$XDG_DATA_HOME/geb/` holds promoted invariants and decisions shared by all worktrees.
+- **Worktree Knowledge Overlay (Layer 2b):** `repos/<repo-slug>/worktrees/<wt-slug>/overlay.jsonl` isolates worktree-local hypotheses, `world/observation`, and `plan/outcome` facts until promoted or garbage-collected.
 
 ---
 
