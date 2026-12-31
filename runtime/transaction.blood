@@ -1,0 +1,149 @@
+namespace geb_runtime
+
+pub enum UndoPolicy {
+    AutoRollback,
+    KeepAndRecord,
+}
+
+pub enum OutcomeStatus {
+    Confirmed,
+    ViolatedKept,
+    RolledBack,
+}
+
+pub struct FactEntry {
+    pub kind: str,
+    pub subject: str,
+    pub detail: str,
+}
+
+pub struct FactLog {
+    pub entries: Vec<FactEntry>,
+}
+
+pub fn fact_log_new() -> FactLog {
+    FactLog { entries: [] }
+}
+
+pub fn fact_log_record(mut log: FactLog, kind: str, subject: str, detail: str) {
+    log.entries.push(FactEntry { kind: kind.clone(), subject: subject.clone(), detail: detail.clone() })
+}
+
+pub struct FileEditPlan {
+    pub plan_id: str,
+    pub path: str,
+    pub new_content: str,
+    pub expected_substring: str,
+}
+
+/// Linear rollback handle: the compiler forces every mutation to either
+/// `commit_undo` (on confirmed observation) or `rollback_undo` (on mismatch).
+pub linear struct UndoHandle {
+    pub path: str,
+    pub previous_content: str,
+}
+
+pub fn apply_file_edit(path: str, new_content: str) -> UndoHandle
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let prev = std.sys.Fs.read_text(path)?
+    std.sys.write_text(path, new_content)?
+    UndoHandle { path: path.clone(), previous_content: prev }
+}
+
+pub fn commit_undo(move undo: UndoHandle) {
+    let UndoHandle { path: _, previous_content: _ } = undo
+}
+
+pub fn rollback_undo(move undo: UndoHandle)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let UndoHandle { path, previous_content } = undo
+    std.sys.write_text(path, previous_content)?
+}
+
+pub struct Observation {
+    pub probe: str,
+    pub target: str,
+    pub matched: bool,
+    pub summary: str,
+}
+
+pub fn observe_file_contains(path: str, expected: str) -> Observation
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let actual = std.sys.Fs.read_text(path)?
+    let ok = actual.contains(expected)
+    let summary = if ok {
+        "matched expected substring"
+    } else {
+        "expected '$expected' not found in '$path'"
+    }
+    Observation {
+        probe: "fs-contains",
+        target: path.clone(),
+        matched: ok,
+        summary: summary,
+    }
+}
+
+pub struct TransactionResult {
+    pub status: OutcomeStatus,
+    pub observation: Observation,
+}
+
+/// Closed-loop `with_transaction`:
+///   Record expectation -> Act (mints linear UndoHandle) -> Observe -> Reconcile / Rollback.
+/// Note: Rolling back the filesystem NEVER erases recorded observation or violation facts.
+pub fn execute_file_transaction(
+    plan: FileEditPlan,
+    policy: UndoPolicy,
+    mut log: FactLog,
+) -> TransactionResult
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed }
+{
+    fact_log_record(
+        mut log,
+        "plan/expectation",
+        plan.plan_id.clone(),
+        "fs-contains(${plan.path}, ${plan.expected_substring})",
+    )
+
+    let undo = apply_file_edit(plan.path, plan.new_content)?
+    let obs = observe_file_contains(plan.path, plan.expected_substring) catch {
+        err => {
+            rollback_undo(move undo)?
+            fail err
+        }
+    }
+
+    fact_log_record(
+        mut log,
+        "world/observation",
+        obs.target.clone(),
+        obs.summary.clone(),
+    )
+
+    if obs.matched {
+        commit_undo(move undo)
+        fact_log_record(mut log, "plan/outcome", plan.plan_id.clone(), "confirmed")
+        TransactionResult { status: .Confirmed, observation: obs }
+    } else {
+        fact_log_record(mut log, "plan/outcome", plan.plan_id.clone(), "violated")
+        match policy {
+            .AutoRollback => {
+                rollback_undo(move undo)?
+                fact_log_record(mut log, "plan/outcome", plan.plan_id.clone(), "rolled-back")
+                TransactionResult { status: .RolledBack, observation: obs }
+            }
+            .KeepAndRecord => {
+                commit_undo(move undo)
+                TransactionResult { status: .ViolatedKept, observation: obs }
+            }
+        }
+    }
+}

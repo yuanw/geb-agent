@@ -28,6 +28,7 @@
             buildArgs = {
               isExecutable = true;
               buildTargets = [ "geb-kernel:exe" ];
+              meta.mainProgram = "geb-kernel";
             };
             devShellPackages = [
               bloodPkg

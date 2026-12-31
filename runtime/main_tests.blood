@@ -3,3 +3,48 @@ namespace geb_runtime
 test "banner formats version" {
     assert banner() == "geb-runtime 0.1.0\n"
 }
+
+test "transaction confirms when observation matches expectation" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("src")?
+        std.sys.write_text("src/auth.lisp", "(defun refresh () :old)")?
+        let log = fact_log_new()
+        let plan = FileEditPlan {
+            plan_id: "plan-1",
+            path: "src/auth.lisp",
+            new_content: "(defun refresh () (with-lock *session-lock* :new))",
+            expected_substring: "with-lock *session-lock*",
+        }
+
+        let res = execute_file_transaction(plan, .AutoRollback, mut log)?
+        assert res.status is .Confirmed
+        assert res.observation.matched
+        assert std.sys.Fs.read_text("src/auth.lisp")?.contains("with-lock *session-lock*")
+        assert log.entries.len() == 3
+    }
+}
+
+test "transaction auto-rolls back on mismatch while preserving observation facts" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("src")?
+        let original = "(defun refresh () :safe-original)"
+        std.sys.write_text("src/auth.lisp", original)?
+        let log = fact_log_new()
+        let plan = FileEditPlan {
+            plan_id: "plan-2",
+            path: "src/auth.lisp",
+            new_content: "(defun refresh () :broken-edit)",
+            expected_substring: "with-lock *session-lock*",
+        }
+
+        let res = execute_file_transaction(plan, .AutoRollback, mut log)?
+        assert res.status is .RolledBack
+        assert !res.observation.matched
+
+        // World state is restored to original
+        assert std.sys.Fs.read_text("src/auth.lisp")? == original
+
+        // Append-only fact log preserves expectation, observation, violation, and rollback
+        assert log.entries.len() == 4
+    }
+}
