@@ -141,6 +141,19 @@ private def runTests : IO Unit := do
   | .error e => assertTrue "McpRead-only row blocks McpWrite/Approval" (e.phase == "effect_row")
   | .ok _ => throw (IO.userError "Expected McpRead-only plan to fail")
 
+  -- 9. Mutating command step requires Approval + WriteFS + FactWrite
+  let cmdPlan : List Step := [
+    .proposeCommand "cplan1" "nix" ["flake", "update"],
+    .requestApproval "ctok1" "cplan1",
+    .withTransaction "Update flake.lock" []
+      [.runCommand "cev1" "cplan1" "ctok1"]
+      [.observeProbe "cobs1" "command-exit-0" "nix"]
+      "exit 0"
+  ]
+  match checkPlan fullRow cmdPlan with
+  | .ok checked => assertTrue "mutating command plan typechecks" (checked.inferredEffects.contains .WriteFS)
+  | .error e => throw (IO.userError s!"Expected command plan to pass, got: {repr e}")
+
   IO.println "All geb-kernel tests passed."
 
 partial def runRpcLoop (db : FactStore) : IO Unit := do

@@ -59,6 +59,56 @@ pub fn rollback_undo(move undo: UndoHandle)
     std.sys.write_text(path, previous_content)?
 }
 
+pub struct FileBackup {
+    pub path: str,
+    pub previous_content: str,
+}
+
+/// Linear multi-file rollback handle: accumulates backups for every mutated file
+/// in a transaction and restores them in reverse (LIFO) order on rollback.
+pub linear struct MultiUndoHandle {
+    pub backups: Vec<FileBackup>,
+}
+
+pub fn multi_undo_new() -> MultiUndoHandle {
+    MultiUndoHandle { backups: [] }
+}
+
+pub fn multi_undo_apply_edit(
+    mut undo: MultiUndoHandle,
+    path: str,
+    old_text: str,
+    new_text: str,
+)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let prev = std.sys.Fs.read_text(path)?
+    let updated = if old_text.is_empty() {
+        new_text.clone()
+    } else {
+        prev.replace(old_text, new_text)
+    }
+    undo.backups.push(FileBackup { path: path.clone(), previous_content: prev })
+    std.sys.write_text(path, updated)?
+}
+
+pub fn commit_multi_undo(move undo: MultiUndoHandle) {
+    let MultiUndoHandle { backups: _ } = undo
+}
+
+pub fn rollback_multi_undo(move undo: MultiUndoHandle)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let MultiUndoHandle { backups } = undo
+    let i = backups.len()
+    while i > 0 {
+        i -= 1
+        std.sys.write_text(backups[i].path, backups[i].previous_content)?
+    }
+}
+
 pub struct Observation {
     pub obs_id: str,
     pub probe: str,

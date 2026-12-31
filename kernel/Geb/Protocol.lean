@@ -55,6 +55,16 @@ partial def parseStep (j : Json) : Except String Step := do
         (← getStrField j "out_ev")
         (← getStrField j "plan_var")
         (← getStrField j "tok_var")
+  | "propose_command" =>
+      return .proposeCommand
+        (← getStrField j "out_plan")
+        (← getStrField j "program")
+        (← getStrListField j "args")
+  | "run_command" =>
+      return .runCommand
+        (← getStrField j "out_ev")
+        (← getStrField j "plan_var")
+        (← getStrField j "tok_var")
   | "query_facts" =>
       return .queryFacts (← getStrField j "out_var") (← getStrField j "predicate")
   | "assert_invariant" =>

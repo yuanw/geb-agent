@@ -163,3 +163,25 @@ test "mcp classifier is fail-closed on unannotated and destructive tools" {
     assert classify_mcp_tool(destructive_tool) is .Irreversible
     assert classify_mcp_tool(unknown_tool) is .Irreversible
 }
+
+test "general CheckedPlan interpreter rolls back multi-file edit atomically on probe failure" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("ws/kernel")?
+        std.sys.write_text("ws/flake.lock", "{\"rev\":\"old-rev\"}")?
+        std.sys.write_text("ws/kernel/lean-toolchain", "leanprover/lean4:v4.36.0")?
+
+        let steps = "[{\"kind\":\"read_file\",\"out_ev\":\"ev1\",\"path\":\"flake.lock\"},{\"kind\":\"read_file\",\"out_ev\":\"ev2\",\"path\":\"kernel/lean-toolchain\"},{\"kind\":\"assert_invariant\",\"out_id\":\"inv-tc\",\"subject\":\"lean-toolchain\",\"claim\":\"toolchain must match flake\",\"ev_var\":\"ev2\"},{\"kind\":\"propose_edit\",\"out_plan\":\"p1\",\"path\":\"flake.lock\",\"old_text\":\"old-rev\",\"new_text\":\"new-rev\",\"ev_var\":\"ev1\"},{\"kind\":\"propose_edit\",\"out_plan\":\"p2\",\"path\":\"kernel/lean-toolchain\",\"old_text\":\"v4.36.0\",\"new_text\":\"v4.99.0\",\"ev_var\":\"ev2\"},{\"kind\":\"request_approval\",\"out_tok\":\"t1\",\"plan_var\":\"p1\"},{\"kind\":\"request_approval\",\"out_tok\":\"t2\",\"plan_var\":\"p2\"},{\"kind\":\"with_transaction\",\"intent\":\"bump deps\",\"assumptions\":[\"inv-tc\"],\"act\":[{\"kind\":\"apply_edit\",\"out_ev\":\"ev3\",\"plan_var\":\"p1\",\"tok_var\":\"t1\"},{\"kind\":\"apply_edit\",\"out_ev\":\"ev4\",\"plan_var\":\"p2\",\"tok_var\":\"t2\"}],\"observe\":[{\"kind\":\"observe_probe\",\"out_obs\":\"obs1\",\"probe\":\"fs-contains\",\"target\":\"kernel/lean-toolchain\"}],\"expect\":\"v4.37.0\"}]"
+
+        let log = fact_log_new()
+        let res = execute_checked_plan_json("ws", "plan-deps-1", steps, true, mut log)?
+        assert !res.ok
+        assert res.rolled_back
+
+        // BOTH files are atomically restored to their original contents!
+        assert std.sys.Fs.read_text("ws/flake.lock")? == "{\"rev\":\"old-rev\"}"
+        assert std.sys.Fs.read_text("ws/kernel/lean-toolchain")? == "leanprover/lean4:v4.36.0"
+
+        // Append-only fact log retains evidence, invariant, expectation, observation, violation, rollback
+        assert log.json_lines.len() >= 6
+    }
+}

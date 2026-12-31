@@ -33,6 +33,8 @@ inductive Step where
   | proposeEdit (outPlan : VarName) (path oldText newText : String) (evVar : VarName)
   | requestApproval (outTok : VarName) (planVar : VarName)
   | applyEdit (outEv : VarName) (planVar tokVar : VarName)
+  | proposeCommand (outPlan : VarName) (program : String) (args : List String)
+  | runCommand (outEv : VarName) (planVar tokVar : VarName)
   | queryFacts (outVar : VarName) (predicate : String)
   | assertInvariant (outId : VarName) (subject claim : String) (evVar : VarName)
   | retractFact (factId reason : String)

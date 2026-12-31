@@ -135,6 +135,25 @@ mutual
             let st := addEffect .WriteFS (addEffect .FactWrite st)
             return { st with tokVars := toks', evVars := (outEv, path) :: st.evVars }
 
+    | .proposeCommand outPlan program _ => do
+        return { st with planVars := (outPlan, s!"cmd:{program}") :: st.planVars }
+
+    | .runCommand outEv planVar tokVar => do
+        checkEffect allowed loc .WriteFS
+        checkEffect allowed loc .FactWrite
+        match lookupVar planVar st.planVars with
+        | none =>
+            throw {
+              phase := "witness_mismatch"
+              location := loc
+              message := s!"Unknown command plan `{planVar}` in `runCommand`."
+              hint := "Construct a command plan via `proposeCommand` before calling `runCommand`."
+            }
+        | some target =>
+            let toks' ← consumeTok tokVar planVar loc st.tokVars
+            let st := addEffect .WriteFS (addEffect .FactWrite st)
+            return { st with tokVars := toks', evVars := (outEv, target) :: st.evVars }
+
     | .queryFacts _ _ => do
         checkEffect allowed loc .FactRead
         return addEffect .FactRead st

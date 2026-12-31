@@ -1,0 +1,292 @@
+namespace geb_runtime
+
+priv struct PendingEdit {
+    pub path: str,
+    pub old_text: str,
+    pub new_text: str,
+}
+
+priv struct PendingCmd {
+    pub program: str,
+    pub args: Vec<str>,
+}
+
+priv struct ExecEnv {
+    pub ev_ids: Map<str, str>,
+    pub edit_plans: Map<str, PendingEdit>,
+    pub cmd_plans: Map<str, PendingCmd>,
+    pub approved_tokens: Map<str, str>,
+}
+
+priv fn exec_env_new() -> ExecEnv {
+    ExecEnv {
+        ev_ids: Map.new(),
+        edit_plans: Map.new(),
+        cmd_plans: Map.new(),
+        approved_tokens: Map.new(),
+    }
+}
+
+pub struct PlanExecResult {
+    pub ok: bool,
+    pub rolled_back: bool,
+    pub summary: str,
+}
+
+priv fn resolve_work_path(work_dir: str, rel_or_abs: str) -> str {
+    if rel_or_abs.starts_with("/") {
+        rel_or_abs.clone()
+    } else {
+        std.path.join(work_dir, rel_or_abs)
+    }
+}
+
+priv struct TxActOp {
+    pub is_edit: bool,
+    pub plan_var: str,
+    pub tok_var: str,
+}
+
+priv struct TxObsOp {
+    pub probe: str,
+    pub target: str,
+}
+
+priv fn run_tx_with_undo(
+    work_dir: str,
+    tx_id: str,
+    first_assumption: str,
+    expect_str: str,
+    acts: Vec<TxActOp>,
+    obs_ops: Vec<TxObsOp>,
+    mut env: ExecEnv,
+    mut log: FactLog,
+) -> (bool, str)
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let undo = multi_undo_new()
+    let act_failed = false
+
+    for op in acts {
+        let _ = env.approved_tokens.remove(op.tok_var)
+        if op.is_edit {
+            if env.edit_plans.get_view(op.plan_var) is .Some(pe) {
+                let full_path = resolve_work_path(work_dir, pe.path)
+                multi_undo_apply_edit(mut undo, full_path, pe.old_text, pe.new_text) catch {
+                    err => {
+                        rollback_multi_undo(move undo)?
+                        fail err
+                    }
+                }
+            }
+        } else {
+            if env.cmd_plans.get_view(op.plan_var) is .Some(pc) {
+                let obs_cmd = observe_command_passes("cmd-$tx_id", work_dir, pc.program, pc.args)
+                if !obs_cmd.matched {
+                    act_failed = true
+                }
+            }
+        }
+    }
+
+    let all_matched = !act_failed
+    let last_obs_id = "obs-$tx_id"
+    let last_summary = "ok"
+    let probe_idx: u64 = 0
+    for op in obs_ops {
+        probe_idx += 1
+        let obs_id = "obs-$tx_id-$probe_idx"
+        last_obs_id = obs_id.clone()
+        fact_log_push(
+            mut log,
+            json_plan_expectation(tx_id, first_assumption, op.probe, op.target, expect_str),
+        )
+        let obs = if op.probe == "fs-contains" {
+            let full_target = resolve_work_path(work_dir, op.target)
+            observe_file_contains(obs_id, full_target, expect_str) catch {
+                err => {
+                    rollback_multi_undo(move undo)?
+                    fail err
+                }
+            }
+        } else if op.probe == "command-exit-0" {
+            observe_command_passes(obs_id, work_dir, "sh", ["-c", op.target.clone()])
+        } else {
+            Observation {
+                obs_id: obs_id,
+                probe: op.probe.clone(),
+                target: op.target.clone(),
+                matched: false,
+                summary: "unknown probe '${op.probe}'",
+            }
+        }
+        let obs_status = if obs.matched { "ok" } else { "error" }
+        fact_log_push(
+            mut log,
+            json_world_observation(obs.obs_id, obs.probe, obs.target, obs_status, obs.summary),
+        )
+        last_summary = obs.summary
+        if !obs.matched {
+            all_matched = false
+        }
+    }
+
+    if all_matched {
+        commit_multi_undo(move undo)
+        fact_log_push(mut log, json_plan_outcome(tx_id, last_obs_id, "confirmed"))
+        (true, last_summary)
+    } else {
+        fact_log_push(mut log, json_plan_outcome(tx_id, last_obs_id, "violated"))
+        rollback_multi_undo(move undo)?
+        fact_log_push(mut log, json_plan_outcome(tx_id, last_obs_id, "rolled-back"))
+        (false, last_summary)
+    }
+}
+
+/// General step-by-step interpreter for a Lean-4-checked JSON `steps` array.
+/// Executes `read_file`, `assert_invariant`, `propose_edit`, `propose_command`,
+/// `request_approval`, and `with_transaction` (with atomic multi-file `MultiUndoHandle` rollback).
+pub fn execute_checked_plan_json(
+    work_dir: str,
+    plan_id: str,
+    steps_json: str,
+    auto_approve: bool,
+    mut log: FactLog,
+) -> PlanExecResult
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    let env = exec_env_new()
+    let cur = std.json.Cursor.new(std.bytes.of_str(steps_json).view_of())
+    let any_rolled_back = false
+    let tx_count: u64 = 0
+
+    while cur.next_elem()? is .Some(step) {
+        let kind = step.field("kind")?.as_str()?
+        match kind {
+            "read_file" => {
+                let out_ev = step.field("out_ev")?.as_str()?
+                let rel_path = step.field("path")?.as_str()?
+                let full_path = resolve_work_path(work_dir, rel_path)
+                let content = std.sys.Fs.read_text(full_path)?
+                let hash = content_hash(content)
+                let ev_id = "ev-$plan_id-$out_ev"
+                fact_log_push(mut log, json_world_file_evidence(ev_id, rel_path, hash))
+                env.ev_ids.insert(move out_ev, move ev_id)
+            }
+            "assert_invariant" => {
+                let out_id = step.field("out_id")?.as_str()?
+                let subject = step.field("subject")?.as_str()?
+                let claim = step.field("claim")?.as_str()?
+                let ev_var = step.field("ev_var")?.as_str()?
+                let ev_id = env.ev_ids.lookup(ev_var) ?? ev_var
+                fact_log_push(mut log, json_agent_invariant(out_id, subject, claim, ev_id))
+            }
+            "propose_edit" => {
+                let out_plan = step.field("out_plan")?.as_str()?
+                let rel_path = step.field("path")?.as_str()?
+                let old_text = step.field("old_text")?.as_str()?
+                let new_text = step.field("new_text")?.as_str()?
+                env.edit_plans.insert(
+                    move out_plan,
+                    PendingEdit { path: rel_path, old_text: old_text, new_text: new_text },
+                )
+            }
+            "propose_command" => {
+                let out_plan = step.field("out_plan")?.as_str()?
+                let program = step.field("program")?.as_str()?
+                let args_cur = step.field("args")?
+                let args: Vec<str> = []
+                while args_cur.next_elem()? is .Some(a) {
+                    args.push(a.as_str()?)
+                }
+                env.cmd_plans.insert(
+                    move out_plan,
+                    PendingCmd { program: program, args: args },
+                )
+            }
+            "request_approval" => {
+                if !auto_approve {
+                    return PlanExecResult {
+                        ok: false,
+                        rolled_back: false,
+                        summary: "suspended: approval required",
+                    }
+                }
+                let out_tok = step.field("out_tok")?.as_str()?
+                let plan_var = step.field("plan_var")?.as_str()?
+                env.approved_tokens.insert(move out_tok, move plan_var)
+            }
+            "with_transaction" => {
+                tx_count += 1
+                let tx_id = "$plan_id-tx-$tx_count"
+                let expect_str = step.field("expect")?.as_str()?
+                let assumptions_cur = step.field("assumptions")?
+                let first_assumption = if assumptions_cur.next_elem()? is .Some(a) {
+                    a.as_str()?
+                } else {
+                    "none"
+                }
+
+                // Parse all `act` and `observe` steps before acquiring the linear `MultiUndoHandle`.
+                let acts: Vec<TxActOp> = []
+                let act_cur = step.field("act")?
+                while act_cur.next_elem()? is .Some(act_step) {
+                    let act_kind = act_step.field("kind")?.as_str()?
+                    if act_kind == "apply_edit" {
+                        acts.push(TxActOp {
+                            is_edit: true,
+                            plan_var: act_step.field("plan_var")?.as_str()?,
+                            tok_var: act_step.field("tok_var")?.as_str()?,
+                        })
+                    } else if act_kind == "run_command" {
+                        acts.push(TxActOp {
+                            is_edit: false,
+                            plan_var: act_step.field("plan_var")?.as_str()?,
+                            tok_var: act_step.field("tok_var")?.as_str()?,
+                        })
+                    }
+                }
+
+                let obs_ops: Vec<TxObsOp> = []
+                let obs_cur = step.field("observe")?
+                while obs_cur.next_elem()? is .Some(obs_step) {
+                    let obs_kind = obs_step.field("kind")?.as_str()?
+                    if obs_kind == "observe_probe" {
+                        obs_ops.push(TxObsOp {
+                            probe: obs_step.field("probe")?.as_str()?,
+                            target: obs_step.field("target")?.as_str()?,
+                        })
+                    }
+                }
+
+                let (matched, summary) = run_tx_with_undo(
+                    work_dir,
+                    tx_id,
+                    first_assumption,
+                    expect_str,
+                    acts,
+                    obs_ops,
+                    mut env,
+                    mut log,
+                )?
+                if !matched {
+                    any_rolled_back = true
+                    return PlanExecResult {
+                        ok: false,
+                        rolled_back: true,
+                        summary: "rolled-back: $summary",
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    PlanExecResult {
+        ok: true,
+        rolled_back: any_rolled_back,
+        summary: "confirmed ($tx_count transaction(s))",
+    }
+}
