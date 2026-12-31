@@ -1,0 +1,87 @@
+namespace geb_runtime
+
+pub struct LlmMessage {
+    pub role: str,
+    pub content: str,
+}
+
+/// Build an OpenAI-compatible `/v1/chat/completions` request payload
+/// compatible with DGX Spark (`NemoChonk-Nano-Heretic` / `Inkling-2-Mini`).
+pub fn build_chat_request(model: str, messages: Vec<LlmMessage>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", model)
+    w.field_f64("temperature", 0.0)
+    w.field_u64("max_tokens", 1024)
+    w.field_object("chat_template_kwargs") { cw =>
+        cw.field_str("reasoning_effort", "none")
+    }
+    w.field_array("messages") { aw =>
+        for m in messages {
+            aw.object { mw =>
+                mw.field_str("role", m.role)
+                mw.field_str("content", m.content)
+            }
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Extract `choices[0].message.content` from an OpenAI chat completion response.
+pub fn extract_assistant_content(response_json: str) -> str
+    fails { std.json.Bad }
+{
+    let cur = std.json.Cursor.new(std.bytes.of_str(response_json).view_of())
+    let choices = cur.field("choices")?
+    let first = choices.index(0)?
+    let msg = first.field("message")?
+    msg.field("content")?.as_str()?
+}
+
+/// Strip optional ```json ... ``` markdown fences and locate the outermost JSON object.
+pub fn extract_json_object(raw: str) -> str {
+    let trimmed = raw.trim()
+    let start = trimmed.find("{") catch { _ => 0 }
+    let slice = trimmed[start..trimmed.len()]
+    let last_brace = loop (i: u64 = slice.len(), found: u64 = slice.len()) {
+        if i == 0 { break found }
+        let idx = i - 1
+        if slice.byte(idx) == '}' {
+            break idx + 1
+        }
+        continue(idx, found)
+    }
+    slice[0..last_brace].trim()
+}
+
+/// Call an OpenAI-compatible chat completions endpoint via `curl`.
+pub fn call_local_llm(base_url: str, model: str, messages: Vec<LlmMessage>) -> str
+    needs { std.sys.Process }
+    fails { std.sys.IoError, std.json.Bad }
+{
+    let url = "$base_url/chat/completions"
+    let body = build_chat_request(model, messages)
+    let base = std.sys.command("curl")
+    let cmd = std.sys.Command {
+        args: [
+            "-sS",
+            "--max-time", "60",
+            "-H", "Content-Type: application/json",
+            "-H", "Authorization: Bearer not-needed",
+            "-X", "POST",
+            "--data-binary", "@-",
+            url,
+        ],
+        ..base
+    }
+    let child = std.sys.spawn_stdin(cmd)?
+    child.write_all(std.bytes.of_str(body).view_of()) catch {
+        err => {
+            child.abort()
+            fail err
+        }
+    }
+    let out = child.close()?
+    extract_assistant_content(out.stdout)?
+}

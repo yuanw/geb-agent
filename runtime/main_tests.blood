@@ -55,3 +55,17 @@ test "transaction auto-rolls back on mismatch while preserving JSONL facts" {
         assert reloaded[3].contains("\"status\":\"rolled-back\"")
     }
 }
+
+test "llm_client builds chat request and strips markdown fences" {
+    let req = build_chat_request("NemoChonk-Nano-Heretic", [
+        LlmMessage { role: "user", content: "hello" },
+    ])
+    assert req.contains("\"model\":\"NemoChonk-Nano-Heretic\"")
+    assert req.contains("\"reasoning_effort\":\"none\"")
+
+    let fenced = "```json\n{\"ok\":true,\"steps\":[]}\n```"
+    assert extract_json_object(fenced) == "{\"ok\":true,\"steps\":[]}"
+
+    let resp = "{\"choices\":[{\"message\":{\"content\":\"{\\\"ok\\\":true}\"}}]}"
+    assert extract_assistant_content(resp)? == "{\"ok\":true}"
+}

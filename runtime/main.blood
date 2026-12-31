@@ -4,11 +4,7 @@ pub fn banner() -> str {
     "geb-runtime 0.1.0\n"
 }
 
-/// End-to-end Strange Loop demonstration:
-///   1. Ask Lean 4 `geb-kernel --rpc` to verify a read-only violation AND a valid plan.
-///   2. Execute a file transaction in `work_dir` that fails its expectation and auto-rolls back.
-///   3. Persist the resulting JSONL facts to `<work_dir>/.agent/facts/project.jsonl`.
-///   4. Reload facts from disk, send them to `geb-kernel --rpc`, and query `disputed_assumptions`.
+/// End-to-end Strange Loop demonstration (deterministic, no LLM):
 pub fn run_strange_loop_demo(kernel_bin: str, work_dir: str) -> str
     needs { std.sys.Fs, std.sys.Process }
     fails { std.sys.IoError, std.Malformed }
@@ -22,7 +18,6 @@ pub fn run_strange_loop_demo(kernel_bin: str, work_dir: str) -> str
     let fact_file = std.path.join(facts_dir, "project.jsonl")
     std.sys.write_text(target_file, "(defun refresh () :safe-original)")?
 
-    // Object level: execute a transaction whose edit violates its expectation -> auto-rollback.
     let log = fact_log_new()
     let plan = FileEditPlan {
         plan_id: "plan-loop-1",
@@ -34,7 +29,6 @@ pub fn run_strange_loop_demo(kernel_bin: str, work_dir: str) -> str
     let tx = execute_file_transaction(plan, .AutoRollback, mut log)?
     persist_facts_jsonl(fact_file, log.json_lines)?
 
-    // Reload from Git-trackable JSONL and feed UP to the Lean 4 meta-level kernel.
     let persisted = load_facts_jsonl(fact_file)?
     let reqs: Vec<str> = [
         "{\"op\":\"ping\"}",
@@ -57,10 +51,146 @@ pub fn run_strange_loop_demo(kernel_bin: str, work_dir: str) -> str
     out
 }
 
-pub fn main() needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+priv fn llm_system_prompt() -> str {
+    let s = "You are an agent inside `geb`, a typed effectful harness verified by a Lean 4 kernel.\n"
+    s.push("Return ONLY a single JSON object (no prose, no markdown fences) with these exact fields:\n")
+    s.push("{\"steps\": [...], \"new_content\": \"...\", \"expected_substring\": \"...\"}\n")
+    s.push("Valid step objects for `steps` (must typecheck in Lean 4):\n")
+    s.push("- {\"kind\":\"read_file\",\"out_ev\":\"ev1\",\"path\":\"src/auth.lisp\"}\n")
+    s.push("- {\"kind\":\"assert_invariant\",\"out_id\":\"inv1\",\"subject\":\"auth/refresh\",\"claim\":\"...\",\"ev_var\":\"ev1\"}\n")
+    s.push("- {\"kind\":\"propose_edit\",\"out_plan\":\"plan1\",\"path\":\"src/auth.lisp\",\"old_text\":\"...\",\"new_text\":\"...\",\"ev_var\":\"ev1\"}\n")
+    s.push("- {\"kind\":\"request_approval\",\"out_tok\":\"tok1\",\"plan_var\":\"plan1\"}\n")
+    s.push("- {\"kind\":\"with_transaction\",\"intent\":\"...\",\"assumptions\":[\"inv1\"],\"act\":[{\"kind\":\"apply_edit\",\"out_ev\":\"ev2\",\"plan_var\":\"plan1\",\"tok_var\":\"tok1\"}],\"observe\":[{\"kind\":\"observe_probe\",\"out_obs\":\"obs1\",\"probe\":\"fs-contains\",\"target\":\"src/auth.lisp\"}],\"expect\":\"...\"}\n")
+    s.push("Rules enforced statically by Lean 4:\n")
+    s.push("1. `propose_edit` requires `ev_var` from a prior `read_file` on the same `path`.\n")
+    s.push("2. `apply_edit` requires `tok_var` from `request_approval` on the exact same `plan_var`, and each token is single-use.\n")
+    s.push("3. `with_transaction.observe` may ONLY contain `observe_probe` or `query_facts` (no mutations).\n")
+    s
+}
+
+/// Live Strange Loop verification against a local OpenAI-compatible LLM (e.g. DGX Spark).
+pub fn run_live_llm_loop(
+    kernel_bin: str,
+    work_dir: str,
+    base_url: str,
+    model: str,
+) -> str
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    let src_dir = std.path.join(work_dir, "src")
+    let facts_dir = std.path.join(work_dir, ".agent/facts")
+    std.sys.Fs.make_dir_all(src_dir)?
+    std.sys.Fs.make_dir_all(facts_dir)?
+
+    let target_file = std.path.join(src_dir, "auth.lisp")
+    let fact_file = std.path.join(facts_dir, "project.jsonl")
+    let initial_code = "(defun refresh () :unlocked-refresh)"
+    std.sys.write_text(target_file, initial_code)?
+
+    let messages: Vec<LlmMessage> = [
+        LlmMessage { role: "system", content: llm_system_prompt() },
+        LlmMessage {
+            role: "user",
+            content: "File `src/auth.lisp` currently contains:\n$initial_code\n\nTask: Update `refresh` so it wraps its body in `(with-lock *session-lock* ...)`, record an invariant about `*session-lock*`, and execute the edit inside `with_transaction`. Set `expected_substring` to `with-lock *session-lock*`.",
+        },
+    ]
+
+    let trace = "=== geb live Strange Loop ===\nendpoint=$base_url\nmodel=$model\n"
+
+    for turn in 1..=3 {
+        trace.push("\n--- turn $turn ---\n")
+        let raw_reply = call_local_llm(base_url, model, messages)?
+        let json_str = extract_json_object(raw_reply)
+        trace.push("llm_json=$json_str\n")
+
+        let parsed = try {
+            let cur = std.json.Cursor.new(std.bytes.of_str(json_str).view_of())
+            let steps_raw = std.text.from_utf8_slice(cur.field("steps")?.raw()?)?
+            let new_content = cur.field("new_content")?.as_str()?
+            let expected = cur.field("expected_substring")?.as_str()?
+            (steps_raw, new_content, expected)
+        } catch {
+            _ => {
+                trace.push("parse_error=LLM did not return valid JSON with steps/new_content/expected_substring\n")
+                messages.push(LlmMessage { role: "assistant", content: raw_reply })
+                messages.push(LlmMessage {
+                    role: "user",
+                    content: "Your output could not be parsed as JSON with `steps`, `new_content`, and `expected_substring`. Return ONLY valid JSON.",
+                })
+                continue
+            }
+        }
+
+        let (steps_raw, new_content, expected) = parsed
+        let check_req = "{\"op\":\"check_plan\",\"allowed\":[\"ReadFS\",\"WriteFS\",\"FactRead\",\"FactWrite\",\"Approval\",\"Observe\"],\"steps\":$steps_raw}"
+        let check_resps = kernel_rpc_batch(kernel_bin, [check_req])?
+        let check_resp = if check_resps.len() > 0 { check_resps[0].clone() } else { "{\"ok\":false,\"error\":\"empty kernel response\"}" }
+        trace.push("lean_check=$check_resp\n")
+
+        if !check_resp.contains("\"ok\":true") {
+            messages.push(LlmMessage { role: "assistant", content: json_str })
+            messages.push(LlmMessage {
+                role: "user",
+                content: "Lean 4 kernel rejected your plan before execution:\n$check_resp\nFix the plan and return ONLY the corrected JSON.",
+            })
+            continue
+        }
+
+        // Lean 4 approved the plan! Now execute the closed-loop transaction in Blood.
+        let log = fact_log_new()
+        let plan = FileEditPlan {
+            plan_id: "plan-live-$turn",
+            assumption_id: "inv1",
+            path: target_file.clone(),
+            new_content: new_content,
+            expected_substring: expected,
+        }
+        let tx = execute_file_transaction(plan, .AutoRollback, mut log)?
+        persist_facts_jsonl(fact_file, log.json_lines)?
+        let persisted = load_facts_jsonl(fact_file)?
+
+        let query_resps = kernel_rpc_batch(kernel_bin, [
+            rpc_apply_delta("projectKnowledge", persisted),
+            rpc_query("disputed_assumptions", ""),
+        ])?
+        let disputed = if query_resps.len() >= 2 { query_resps[1].clone() } else { "{}" }
+        trace.push("lean_disputed=$disputed\n")
+
+        match tx.status {
+            .Confirmed => {
+                let final_code = std.sys.Fs.read_text(target_file)?
+                trace.push("outcome=confirmed\nfinal_file=$final_code\n")
+                return trace
+            }
+            .RolledBack => {
+                trace.push("outcome=rolled-back\n")
+                messages.push(LlmMessage { role: "assistant", content: json_str })
+                messages.push(LlmMessage {
+                    role: "user",
+                    content: "Transaction rolled back because observation failed (${tx.observation.summary}). Lean 4 disputed_assumptions: $disputed. Revise your plan and return ONLY corrected JSON.",
+                })
+            }
+            .ViolatedKept => {
+                trace.push("outcome=violated-kept\n")
+                return trace
+            }
+        }
+    }
+
+    trace.push("\noutcome=max-turns-reached\n")
+    trace
+}
+
+pub fn main() needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let args = std.os.args()
     if args.len() >= 3 && args[0] == "demo" {
         let report = run_strange_loop_demo(args[1], args[2])?
+        std.sys.Stdio.write_out(report)?
+    } else if args.len() >= 3 && args[0] == "loop" {
+        let base_url = if args.len() >= 4 { args[3].clone() } else { "http://dgx-spark.local:8888/v1" }
+        let model = if args.len() >= 5 { args[4].clone() } else { "NemoChonk-Nano-Heretic" }
+        let report = run_live_llm_loop(args[1], args[2], base_url, model)?
         std.sys.Stdio.write_out(report)?
     } else {
         std.sys.Stdio.write_out(banner())?
