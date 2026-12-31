@@ -13,11 +13,20 @@
       systems = [ "aarch64-darwin" "aarch64-linux" "x86_64-linux" ];
       imports = [ inputs.lean-flakes.flakeModule ];
 
-      perSystem = { system, pkgs, ... }:
+      perSystem = { config, system, pkgs, ... }:
         let
           bloodPkg = inputs.blood-nix.packages.${system}.blood;
           bloodSkill = inputs.blood-nix.packages.${system}.blood-skill-nix;
           bloodLib = inputs.blood-nix.lib.${system};
+          runtimePkg = bloodLib.buildBloodPackage {
+            pname = "geb-runtime";
+            version = "0.1.0";
+            src = ./runtime;
+          };
+          elispPkg = pkgs.runCommand "geb-org-0.1.0" { } ''
+            mkdir -p "$out/share/emacs/site-lisp"
+            cp ${./emacs/geb-org.el} "$out/share/emacs/site-lisp/geb-org.el"
+          '';
         in
         {
           lean = {
@@ -37,10 +46,16 @@
           };
 
           packages = {
-            runtime = bloodLib.buildBloodPackage {
-              pname = "geb-runtime";
-              version = "0.1.0";
-              src = ./runtime;
+            runtime = runtimePkg;
+            geb-org = elispPkg;
+            geb = pkgs.symlinkJoin {
+              name = "geb-0.1.0";
+              paths = [
+                config.packages.default
+                runtimePkg
+                elispPkg
+              ];
+              meta.mainProgram = "geb-runtime";
             };
             blood-skill = bloodSkill;
           };
