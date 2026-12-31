@@ -50,5 +50,18 @@
       (should (string-match-p "^\\* CANCELED Risky deploy" (buffer-string)))
       (should (string-match-p "inference is busy on dgx-spark" (buffer-string))))))
 
+(ert-deftest geb-org-prompt-inserts-verified-waiting-plan ()
+  "Mocking `geb-runtime plan` inserts a formatted WAITING subtree with inferred effects."
+  (cl-letf (((symbol-function 'geb-org--call-runtime)
+             (lambda (&rest _args)
+               "{\"ok\":true,\"worktree\":\"wt-1\",\"inferred_effects\":[\"ReadFS\",\"Approval\",\"WriteFS\"],\"steps\":[{\"kind\":\"read_file\",\"out_ev\":\"ev1\",\"path\":\"flake.nix\"}]}")))
+    (with-temp-buffer
+      (org-mode)
+      (geb-org-prompt "Update flake.lock" "/tmp/demo")
+      (goto-char (point-min))
+      (should (string-match-p "^\\* WAITING Update flake\\.lock :geb:" (buffer-string)))
+      (should (string-match-p ":GEB_EFFECTS: ReadFS Approval WriteFS" (buffer-string)))
+      (should (string-match-p "\"kind\": \"read_file\"" (geb-org-extract-plan-at-point))))))
+
 (provide 'geb-org-tests)
 ;;; geb-org-tests.el ends here

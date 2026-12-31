@@ -295,6 +295,83 @@ pub fn run_agent_task(
     trace
 }
 
+/// Draft-only planner for Emacs (`M-x geb-org-prompt`):
+/// Projects worktree Datalog context -> prompts local LLM -> gates through Lean 4 `check_plan`
+/// (with up to 3 self-repair turns) -> returns verified plan JSON WITHOUT executing any mutation.
+pub fn run_plan_json(
+    kernel_bin: str,
+    work_dir: str,
+    goal: str,
+    base_url: str,
+    model: str,
+) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    let id = resolve_git_identity(work_dir)
+    let base_facts = load_or_build_base_index(work_dir, id)?
+    let dirty_facts = index_dirty_files(work_dir)?
+    let shared_facts = load_facts_jsonl(repo_shared_facts_path(id))?
+    let wt_facts = load_facts_jsonl(worktree_overlay_facts_path(id))?
+
+    let init_resps = kernel_rpc_batch(kernel_bin, [
+        rpc_apply_delta("codeIndex", base_facts),
+        rpc_apply_delta("codeOverlay", dirty_facts),
+        rpc_apply_delta("projectKnowledge", shared_facts),
+        rpc_apply_delta("worktreeOverlay", wt_facts),
+        rpc_query("active_invariants", ""),
+        rpc_query("stale_invariants", ""),
+    ])?
+    let active_json = if init_resps.len() >= 5 { init_resps[4].clone() } else { "{}" }
+    let stale_json = if init_resps.len() >= 6 { init_resps[5].clone() } else { "{}" }
+
+    let messages: Vec<LlmMessage> = [
+        LlmMessage { role: "system", content: task_system_prompt() },
+        LlmMessage {
+            role: "user",
+            content: "Active invariants: $active_json\nStale invariants: $stale_json\nGoal: $goal\nReturn ONLY `{\"steps\": [...]}`.",
+        },
+    ]
+
+    for _ in 1..=3 {
+        let raw = call_local_llm(base_url, model, messages)?
+        let json_str = extract_json_object(raw)
+        let steps_compact = try {
+            let cur = std.json.Cursor.new(std.bytes.of_str(json_str).view_of())
+            let raw_steps = std.text.from_utf8_slice(cur.field("steps")?.raw()?)?
+            std.json.Value.parse(raw_steps)?.encode()
+        } catch {
+            _ => ""
+        }
+        if steps_compact.is_empty() {
+            messages.push(LlmMessage { role: "assistant", content: raw })
+            messages.push(LlmMessage { role: "user", content: "Return ONLY valid JSON: {\"steps\": [...]}" })
+            continue
+        }
+
+        let check_req = "{\"op\":\"check_plan\",\"allowed\":[\"ReadFS\",\"WriteFS\",\"FactRead\",\"FactWrite\",\"Approval\",\"Observe\",\"McpRead\",\"McpWrite\"],\"steps\":$steps_compact}"
+        let check_resps = kernel_rpc_batch(kernel_bin, [check_req])?
+        let check_resp = if check_resps.len() > 0 { check_resps[0].clone() } else { "{\"ok\":false}" }
+        if check_resp.contains("\"ok\":true") {
+            let effs_raw = try {
+                let c = std.json.Cursor.new(std.bytes.of_str(check_resp).view_of())
+                std.text.from_utf8_slice(c.field("inferred_effects")?.raw()?)?
+            } catch {
+                _ => "[]"
+            }
+            return "{\"ok\":true,\"worktree\":\"${id.worktree_slug}\",\"inferred_effects\":$effs_raw,\"steps\":$steps_compact}\n"
+        }
+
+        messages.push(LlmMessage { role: "assistant", content: json_str })
+        messages.push(LlmMessage {
+            role: "user",
+            content: "Lean 4 rejected your plan: $check_resp. Fix and return ONLY JSON.",
+        })
+    }
+
+    "{\"ok\":false,\"error\":\"LLM failed to produce a Lean-4-valid plan within 3 turns\"}\n"
+}
+
 /// Emit a single JSON snapshot of Active, Stale, and Disputed Datalog facts for Emacs (`geb-org.el`).
 pub fn run_knowledge_json(kernel_bin: str, work_dir: str) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Process }
@@ -385,6 +462,11 @@ pub fn main() needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std
         let base_url = if args.len() >= 5 { args[4].clone() } else { "http://dgx-spark.local:8888/v1" }
         let model = if args.len() >= 6 { args[5].clone() } else { "NemoChonk-Nano-Heretic" }
         let report = run_agent_task(args[1], args[2], args[3], base_url, model)?
+        std.sys.Stdio.write_out(report)?
+    } else if args.len() >= 4 && args[0] == "plan" {
+        let base_url = if args.len() >= 5 { args[4].clone() } else { "http://dgx-spark.local:8888/v1" }
+        let model = if args.len() >= 6 { args[5].clone() } else { "NemoChonk-Nano-Heretic" }
+        let report = run_plan_json(args[1], args[2], args[3], base_url, model)?
         std.sys.Stdio.write_out(report)?
     } else if args.len() >= 3 && args[0] == "knowledge" {
         let report = run_knowledge_json(args[1], args[2])?

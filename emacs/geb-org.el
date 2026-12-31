@@ -30,6 +30,16 @@
   :type 'string
   :group 'geb-org)
 
+(defcustom geb-org-llm-base-url "http://dgx-spark.local:8888/v1"
+  "OpenAI-compatible base URL for `geb-org-prompt`."
+  :type 'string
+  :group 'geb-org)
+
+(defcustom geb-org-llm-model "NemoChonk-Nano-Heretic"
+  "Model ID served at `geb-org-llm-base-url`."
+  :type 'string
+  :group 'geb-org)
+
 (defun geb-org-insert-transaction (title plan-id work-dir effects steps-json)
   "Insert a `WAITING` Org subtree for a proposed `geb` transaction.
 TITLE is the heading text, PLAN-ID the identifier, WORK-DIR the workspace root,
@@ -51,6 +61,33 @@ EFFECTS a list of effect names, and STEPS-JSON the JSON plan payload."
   (insert "#+begin_src json :geb-plan\n")
   (insert (string-trim steps-json))
   (insert "\n#+end_src\n"))
+
+(defun geb-org-prompt (prompt &optional work-dir)
+  "Prompt the local LLM via `geb-runtime plan` and insert a Lean-4-checked `WAITING` subtree.
+No side effects are executed until you run `geb-org-approve-at-point`."
+  (interactive
+   (list
+    (read-string "geb prompt: ")
+    (read-directory-name "Work directory: " default-directory)))
+  (let* ((dir (expand-file-name (or work-dir default-directory)))
+         (raw (geb-org--call-runtime
+               "plan" geb-org-kernel-bin dir prompt
+               geb-org-llm-base-url geb-org-llm-model))
+         (parsed (json-parse-string raw :object-type 'alist :array-type 'list))
+         (ok (eq (alist-get 'ok parsed) t)))
+    (unless ok
+      (error "geb-org-prompt failed: %s" (or (alist-get 'error parsed) raw)))
+    (let* ((effects (alist-get 'inferred_effects parsed))
+           (steps-obj `((steps . ,(vconcat (alist-get 'steps parsed)))))
+           (pretty-json
+            (with-temp-buffer
+              (insert (json-encode steps-obj))
+              (json-pretty-print-buffer)
+              (buffer-string)))
+           (plan-id (format "plan-%s" (format-time-string "%Y%m%d-%H%M%S"))))
+      (geb-org-insert-transaction prompt plan-id dir effects pretty-json)
+      (message "geb: inserted Lean-4-verified WAITING plan (effects: %s)"
+               (string-join effects " ")))))
 
 (defun geb-org-extract-plan-at-point ()
   "Extract the JSON string from the `#+begin_src json` block in the current Org subtree."
