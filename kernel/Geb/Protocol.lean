@@ -15,6 +15,8 @@ private def parseEffect (s : String) : Except String Effect :=
   | "FactWrite" => .ok .FactWrite
   | "Approval" => .ok .Approval
   | "Observe" => .ok .Observe
+  | "McpRead" => .ok .McpRead
+  | "McpWrite" => .ok .McpWrite
   | "UntrustedExec" => .ok .UntrustedExec
   | other => .error s!"Unknown effect: {other}"
 
@@ -68,6 +70,23 @@ partial def parseStep (j : Json) : Except String Step := do
         (← getStrField j "out_obs")
         (← getStrField j "probe")
         (← getStrField j "target")
+  | "mcp_observe" =>
+      return .mcpObserve
+        (← getStrField j "out_obs")
+        (← getStrField j "server")
+        (← getStrField j "tool")
+        (← getStrField j "args_json")
+  | "propose_mcp_call" =>
+      return .proposeMcpCall
+        (← getStrField j "out_plan")
+        (← getStrField j "server")
+        (← getStrField j "tool")
+        (← getStrField j "args_json")
+  | "mcp_call" =>
+      return .mcpCall
+        (← getStrField j "out_res")
+        (← getStrField j "plan_var")
+        (← getStrField j "tok_var")
   | "with_transaction" =>
       let intent ← getStrField j "intent"
       let assumptions ← getStrListField j "assumptions"

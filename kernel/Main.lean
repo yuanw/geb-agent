@@ -121,6 +121,26 @@ private def runTests : IO Unit := do
     "{\"op\":\"check_plan\",\"allowed\":[\"ReadFS\"],\"steps\":[{\"kind\":\"read_file\",\"out_ev\":\"ev1\",\"path\":\"a.lisp\"}]}"
   assertTrue "rpc check_plan returns ok" ((respCheck.splitOn "\"ok\":true").length > 1)
 
+  -- 8. MCP typed effects: mcpObserve mints Evidence; mcpCall requires McpWrite + affine Approved
+  let mcpRow : Row := [.McpRead, .McpWrite, .FactWrite, .Approval]
+  let mcpPlan : List Step := [
+    .mcpObserve "obs1" "github" "get_pr" "{}",
+    .assertInvariant "inv-pr" "pr/123" "CI must be green" "obs1",
+    .proposeMcpCall "mplan1" "github" "post_comment" "{\"body\":\"ok\"}",
+    .requestApproval "mtok1" "mplan1",
+    .mcpCall "mres1" "mplan1" "mtok1"
+  ]
+  match checkPlan mcpRow mcpPlan with
+  | .ok checked =>
+      assertTrue "valid MCP plan typechecks" (checked.inferredEffects.contains .McpWrite)
+  | .error e =>
+      throw (IO.userError s!"Expected valid MCP plan to pass, got: {repr e}")
+
+  let mcpReadOnly : Row := [.McpRead, .FactWrite]
+  match checkPlan mcpReadOnly mcpPlan with
+  | .error e => assertTrue "McpRead-only row blocks McpWrite/Approval" (e.phase == "effect_row")
+  | .ok _ => throw (IO.userError "Expected McpRead-only plan to fail")
+
   IO.println "All geb-kernel tests passed."
 
 partial def runRpcLoop (db : FactStore) : IO Unit := do

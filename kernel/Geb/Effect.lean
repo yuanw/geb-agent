@@ -7,6 +7,8 @@ inductive Effect where
   | FactWrite
   | Approval
   | Observe
+  | McpRead
+  | McpWrite
   | UntrustedExec
   deriving Repr, DecidableEq
 
@@ -17,6 +19,8 @@ def Effect.toString : Effect → String
   | .FactWrite => "FactWrite"
   | .Approval => "Approval"
   | .Observe => "Observe"
+  | .McpRead => "McpRead"
+  | .McpWrite => "McpWrite"
   | .UntrustedExec => "UntrustedExec"
 
 instance : ToString Effect := ⟨Effect.toString⟩
@@ -33,6 +37,9 @@ inductive Step where
   | assertInvariant (outId : VarName) (subject claim : String) (evVar : VarName)
   | retractFact (factId reason : String)
   | observeProbe (outObs : VarName) (probe target : String)
+  | mcpObserve (outObs : VarName) (server tool argsJson : String)
+  | proposeMcpCall (outPlan : VarName) (server tool argsJson : String)
+  | mcpCall (outRes : VarName) (planVar tokVar : VarName)
   | withTransaction
       (intent : String)
       (assumptions : List String)

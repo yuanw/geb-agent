@@ -1,0 +1,104 @@
+namespace geb_runtime
+
+pub enum McpEffectClass {
+    McpRead,
+    McpWrite,
+    Irreversible,
+}
+
+pub struct McpToolInfo {
+    pub server: str,
+    pub name: str,
+    pub read_only_hint: Option<bool>,
+    pub destructive_hint: Option<bool>,
+}
+
+/// Fail-closed MCP tool classifier:
+/// - `destructive_hint == true` -> `Irreversible`
+/// - `read_only_hint == true` -> `McpRead` (safe inside `with_transaction.observe`, mints Evidence)
+/// - `read_only_hint == false && destructive_hint == false` -> `McpWrite` (requires Approved token)
+/// - Unannotated / unknown -> `Irreversible` (fail-closed!)
+pub fn classify_mcp_tool(tool: McpToolInfo) -> McpEffectClass {
+    if tool.destructive_hint is .Some(true) {
+        return .Irreversible
+    }
+    if tool.read_only_hint is .Some(true) {
+        return .McpRead
+    }
+    if tool.read_only_hint is .Some(false) && tool.destructive_hint is .Some(false) {
+        return .McpWrite
+    }
+    .Irreversible
+}
+
+pub fn mcp_effect_name(cls: McpEffectClass) -> str {
+    match cls {
+        .McpRead => "McpRead"
+        .McpWrite => "McpWrite"
+        .Irreversible => "UntrustedExec"
+    }
+}
+
+pub fn mcp_build_initialize_req(id: u64) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"geb\",\"version\":\"0.1.0\"}}}"
+}
+
+pub fn mcp_build_tools_list_req(id: u64) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/list\",\"params\":{}}"
+}
+
+pub fn mcp_build_tools_call_req(id: u64, tool_name: str, args_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool_name\",\"arguments\":$args_json}}"
+}
+
+/// Call a stdio MCP server (`initialize` -> `notifications/initialized` -> `tools/call`)
+/// and automatically record a `world/observation` fact into `log`.
+pub fn mcp_call_stdio(
+    obs_id: str,
+    server: str,
+    program: str,
+    args: Vec<str>,
+    tool_name: str,
+    args_json: str,
+    mut log: FactLog,
+) -> Observation
+    needs { std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let base = std.sys.command(program)
+    let cmd = std.sys.Command {
+        args: args.clone(),
+        ..base
+    }
+    let child = std.sys.spawn_stdin(cmd)?
+    let payload = std.bytes.Bytes.new()
+    payload.push_str(mcp_build_initialize_req(1))
+    payload.push_byte('\n')
+    payload.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+    payload.push_str(mcp_build_tools_call_req(2, tool_name, args_json))
+    payload.push_byte('\n')
+
+    child.write_all(payload.view_of()) catch {
+        err => {
+            child.abort()
+            fail err
+        }
+    }
+    let out = child.close()?
+    let ok = !out.stdout.trim().is_empty() && !out.stdout.contains("\"error\"")
+    let summary = if ok {
+        out.stdout.trim()
+    } else {
+        "mcp error: ${out.stdout.trim()} ${out.stderr.trim()}"
+    }
+    let target = "mcp:$server/$tool_name"
+    let status = if ok { "ok" } else { "error" }
+    fact_log_push(mut log, json_world_observation(obs_id, "mcp-call", target, status, summary))
+    Observation {
+        obs_id: obs_id.clone(),
+        probe: "mcp-call",
+        target: target,
+        matched: ok,
+        summary: summary,
+    }
+}

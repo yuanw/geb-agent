@@ -98,3 +98,68 @@ test "project_slug is deterministic and isolates workspaces" {
     assert s1 == s2
     assert s1 != s3
 }
+
+test "skill loader discovers SKILL.md and enforces effect ceilings" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("skills/reviewer")?
+        std.sys.Fs.make_dir_all("skills/deployer")?
+        std.sys.write_text(
+            "skills/reviewer/SKILL.md",
+            "---\nname: reviewer\ndescription: Read-only code review\n---\n# Reviewer\n",
+        )?
+        std.sys.write_text(
+            "skills/deployer/SKILL.md",
+            "---\nname: deployer\ndescription: Deploy service\n---\n# Deployer\n",
+        )?
+        std.sys.write_text(
+            "skills/deployer/skill.json",
+            "{\"allowed_effects\":[\"ReadFS\",\"McpWrite\",\"Approval\"]}",
+        )?
+
+        let skills = discover_skills(["skills"])?
+        assert skills.len() == 2
+
+        let read_only: Vec<str> = ["ReadFS", "FactRead", "Observe"]
+        let mut_row: Vec<str> = ["ReadFS", "McpWrite", "Approval"]
+        for s in skills {
+            if s.name == "reviewer" {
+                assert skill_allowed_in_row(s, read_only)
+            } else if s.name == "deployer" {
+                assert !skill_allowed_in_row(s, read_only)
+                assert skill_allowed_in_row(s, mut_row)
+            }
+        }
+    }
+}
+
+test "mcp classifier is fail-closed on unannotated and destructive tools" {
+    let read_tool = McpToolInfo {
+        server: "github",
+        name: "get_pr",
+        read_only_hint: .Some(true),
+        destructive_hint: .None,
+    }
+    let write_tool = McpToolInfo {
+        server: "github",
+        name: "post_comment",
+        read_only_hint: .Some(false),
+        destructive_hint: .Some(false),
+    }
+    let destructive_tool = McpToolInfo {
+        server: "github",
+        name: "delete_repo",
+        read_only_hint: .Some(false),
+        destructive_hint: .Some(true),
+    }
+    let unknown_tool = McpToolInfo {
+        server: "custom",
+        name: "mystery_op",
+        read_only_hint: .None,
+        destructive_hint: .None,
+    }
+
+    assert classify_mcp_tool(read_tool) is .McpRead
+    assert classify_mcp_tool(write_tool) is .McpWrite
+    assert classify_mcp_tool(destructive_tool) is .Irreversible
+    assert classify_mcp_tool(unknown_tool) is .Irreversible
+}

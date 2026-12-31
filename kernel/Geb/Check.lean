@@ -161,11 +161,35 @@ mutual
         let st := addEffect .Observe st
         return { st with evVars := (outObs, target) :: st.evVars }
 
+    | .mcpObserve outObs server tool _ => do
+        checkEffect allowed loc .McpRead
+        let st := addEffect .McpRead st
+        return { st with evVars := (outObs, s!"mcp:{server}/{tool}") :: st.evVars }
+
+    | .proposeMcpCall outPlan server tool _ => do
+        return { st with planVars := (outPlan, s!"mcp:{server}/{tool}") :: st.planVars }
+
+    | .mcpCall outRes planVar tokVar => do
+        checkEffect allowed loc .McpWrite
+        checkEffect allowed loc .FactWrite
+        match lookupVar planVar st.planVars with
+        | none =>
+            throw {
+              phase := "witness_mismatch"
+              location := loc
+              message := s!"Unknown MCP call plan `{planVar}` in `mcpCall`."
+              hint := "Construct an MCP call plan via `proposeMcpCall` before calling `mcpCall`."
+            }
+        | some target =>
+            let toks' ← consumeTok tokVar planVar loc st.tokVars
+            let st := addEffect .McpWrite (addEffect .FactWrite st)
+            return { st with tokVars := toks', evVars := (outRes, target) :: st.evVars }
+
     | .withTransaction _ _ actSteps obsSteps _ => do
         checkEffect allowed loc .FactWrite
         let st1 ← checkSteps allowed (idx + 1) actSteps (addEffect .FactWrite st)
         -- Observe block is statically restricted to read-only observation effects.
-        let obsAllowed : Row := [.Observe, .FactRead]
+        let obsAllowed : Row := [.Observe, .FactRead, .McpRead]
         let st2 ← checkSteps obsAllowed (idx + 100) obsSteps st1
         return st2
 

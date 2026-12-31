@@ -50,7 +50,16 @@ Parallel agents and branches operate in separate `git worktree`s without duplica
 - `context-relevant` Datalog projection for `active` vs. `passive` `knowledge-mode`.
 - LLM plan generation → Lean 4 typecheck → self-repair loop on type error.
 
-### Slice 4 — Emacs / Org-Mode Control Plane (`lispm-agent` Style)
+### Slice 4 — Typed Skills & Fail-Closed MCP Integration *(Current)*
+**Goal:** Integrate Skills (`SKILL.md` + optional typed manifest) and MCP servers into `geb`'s static effect system and Datalog Strange Loop without introducing untyped `IO` escape hatches.
+- **Lean 4 (`kernel/`):**
+  - `McpRead` and `McpWrite` effects in `Geb/Effect.lean`, `Geb/Check.lean`, and `Geb/Protocol.lean`.
+  - `mcpObserve` (allowed in `with_transaction.observe`, mints `Evidence`) and `proposeMcpCall` → `requestApproval` → `mcpCall` (requires `McpWrite` + affine `Approved` token).
+- **Blood (`runtime/`):**
+  - `skills.blood`: discovers `SKILL.md` + optional `skill.json` from `$XDG_CONFIG_HOME/geb/skills/` and external dirs (e.g. `$BLOOD_NIX_SKILL`), enforces `skill.allowed_effects ⊆ agent.allowed_row`, and indexes `skill/available` facts.
+  - `mcp.blood`: fail-closed MCP tool classifier (`readOnlyHint: true` → `McpRead`; `destructiveHint: true` or unannotated → `Irreversible`/`Approval`), stdio JSON-RPC client (`initialize`, `tools/list`, `tools/call`), and `world/observation` recording with hermetic tests.
+
+### Slice 5 — Emacs / Org-Mode Control Plane (`lispm-agent` Style)
 **Goal:** Interactive human-in-the-loop workflow inside Emacs.
 - Suspended `requestApproval` / `with-transaction` rendered as Org `TODO WAITING` blocks (showing Action, Observation Probe, Expected Outcome, Undo Policy).
 - Editing expectations or approving/rejecting resumes the Blood runtime continuation.

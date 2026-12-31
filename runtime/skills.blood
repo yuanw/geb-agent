@@ -1,0 +1,112 @@
+namespace geb_runtime
+
+pub struct SkillSpec {
+    pub name: str,
+    pub description: str,
+    pub skill_md_path: str,
+    pub allowed_effects: Vec<str>,
+}
+
+priv fn default_skill_effects() -> Vec<str> {
+    // Fail-closed default: read-only observation until a skill.json manifest declares more.
+    ["ReadFS", "FactRead", "Observe"]
+}
+
+priv fn parse_frontmatter_field(md: str, key: str) -> Option<str> {
+    let prefix = "$key:"
+    let in_fm = false
+    let line_idx: u64 = 0
+    for line in md.lines() {
+        let trimmed = line.trim()
+        if line_idx == 0 && trimmed == "---" {
+            in_fm = true
+            line_idx += 1
+            continue
+        }
+        if in_fm {
+            if trimmed == "---" {
+                break
+            }
+            if trimmed.starts_with(prefix) {
+                let val = trimmed[prefix.len()..trimmed.len()].trim()
+                if !val.is_empty() {
+                    return .Some(val)
+                }
+            }
+        }
+        line_idx += 1
+    }
+    .None
+}
+
+priv fn parse_skill_manifest_effects(json_text: str) -> Vec<str> {
+    try {
+        let cur = std.json.Cursor.new(std.bytes.of_str(json_text).view_of())
+        let arr = cur.field("allowed_effects")?
+        let effects: Vec<str> = []
+        while arr.next_elem()? is .Some(elem) {
+            effects.push(elem.as_str()?)
+        }
+        if effects.is_empty() { default_skill_effects() } else { effects }
+    } catch {
+        _ => default_skill_effects()
+    }
+}
+
+/// Discover skills (`<dir>/SKILL.md` + optional `<dir>/skill.json`) across `roots`.
+pub fn discover_skills(roots: Vec<str>) -> Vec<SkillSpec>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let found: Vec<SkillSpec> = []
+    for root in roots {
+        if !std.sys.Fs.exists(root)? {
+            continue
+        }
+        let entries = std.sys.Fs.list(root)?
+        for entry in entries {
+            if !(entry.kind is .Dir) {
+                continue
+            }
+            let dir_path = std.path.join(root, entry.name)
+            let md_path = std.path.join(dir_path, "SKILL.md")
+            if !std.sys.Fs.exists(md_path)? {
+                continue
+            }
+            let md = std.sys.Fs.read_text(md_path)?
+            let name = parse_frontmatter_field(md, "name") ?? entry.name.clone()
+            let desc = parse_frontmatter_field(md, "description") ?? ""
+            let manifest_path = std.path.join(dir_path, "skill.json")
+            let effects = if std.sys.Fs.exists(manifest_path)? {
+                parse_skill_manifest_effects(std.sys.Fs.read_text(manifest_path)?)
+            } else {
+                default_skill_effects()
+            }
+            found.push(SkillSpec {
+                name: name,
+                description: desc,
+                skill_md_path: md_path,
+                allowed_effects: effects,
+            })
+        }
+    }
+    found
+}
+
+/// Static effect-ceiling check: every effect requested by `skill` must be permitted by `agent_row`.
+pub fn skill_allowed_in_row(skill: SkillSpec, agent_row: Vec<str>) -> bool {
+    for eff in skill.allowed_effects {
+        if !agent_row.contains(eff) {
+            return false
+        }
+    }
+    true
+}
+
+/// Lazy on-demand load of a skill's `SKILL.md` body.
+pub fn load_skill_body(skill: SkillSpec) -> str
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed }
+{
+    std.sys.Fs.read_text(skill.skill_md_path)?
+}
