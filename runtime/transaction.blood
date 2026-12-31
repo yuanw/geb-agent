@@ -74,6 +74,16 @@ pub fn multi_undo_new() -> MultiUndoHandle {
     MultiUndoHandle { backups: [] }
 }
 
+pub fn multi_undo_backup_file(mut undo: MultiUndoHandle, path: str)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed }
+{
+    if std.sys.Fs.exists(path)? {
+        let prev = std.sys.Fs.read_text(path)?
+        undo.backups.push(FileBackup { path: path.clone(), previous_content: prev })
+    }
+}
+
 pub fn multi_undo_apply_edit(
     mut undo: MultiUndoHandle,
     path: str,

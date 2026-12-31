@@ -13,6 +13,7 @@ priv struct PendingCmd {
 
 priv struct ExecEnv {
     pub ev_ids: Map<str, str>,
+    pub read_paths: Vec<str>,
     pub edit_plans: Map<str, PendingEdit>,
     pub cmd_plans: Map<str, PendingCmd>,
     pub approved_tokens: Map<str, str>,
@@ -21,6 +22,7 @@ priv struct ExecEnv {
 priv fn exec_env_new() -> ExecEnv {
     ExecEnv {
         ev_ids: Map.new(),
+        read_paths: [],
         edit_plans: Map.new(),
         cmd_plans: Map.new(),
         approved_tokens: Map.new(),
@@ -82,7 +84,27 @@ priv fn run_tx_with_undo(
             }
         } else {
             if env.cmd_plans.get_view(op.plan_var) is .Some(pc) {
+                // Back up any files read earlier in the plan + flake.lock before mutating command.
+                let lock_path = resolve_work_path(work_dir, "flake.lock")
+                multi_undo_backup_file(mut undo, lock_path) catch {
+                    err => {
+                        rollback_multi_undo(move undo)?
+                        fail err
+                    }
+                }
+                for rp in env.read_paths {
+                    multi_undo_backup_file(mut undo, rp) catch {
+                        err => {
+                            rollback_multi_undo(move undo)?
+                            fail err
+                        }
+                    }
+                }
                 let obs_cmd = observe_command_passes("cmd-$tx_id", work_dir, pc.program, pc.args)
+                fact_log_push(
+                    mut log,
+                    json_world_observation(obs_cmd.obs_id, obs_cmd.probe, obs_cmd.target, if obs_cmd.matched { "ok" } else { "error" }, obs_cmd.summary),
+                )
                 if !obs_cmd.matched {
                     act_failed = true
                 }
@@ -173,6 +195,7 @@ pub fn execute_checked_plan_json(
                 let hash = content_hash(content)
                 let ev_id = "ev-$plan_id-$out_ev"
                 fact_log_push(mut log, json_world_file_evidence(ev_id, rel_path, hash))
+                env.read_paths.push(full_path)
                 env.ev_ids.insert(move out_ev, move ev_id)
             }
             "assert_invariant" => {

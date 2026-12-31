@@ -183,6 +183,118 @@ pub fn run_live_llm_loop(
     trace
 }
 
+priv fn task_system_prompt() -> str {
+    let s = "You are `geb`, a typed effectful agent verified by a Lean 4 kernel.\n"
+    s.push("Return ONLY a single JSON object: {\"steps\": [...]} (no prose, no markdown fences).\n")
+    s.push("Valid step objects for `steps`:\n")
+    s.push("- {\"kind\":\"read_file\",\"out_ev\":\"ev1\",\"path\":\"flake.nix\"}\n")
+    s.push("- {\"kind\":\"assert_invariant\",\"out_id\":\"inv1\",\"subject\":\"flake\",\"claim\":\"...\",\"ev_var\":\"ev1\"}\n")
+    s.push("- {\"kind\":\"propose_edit\",\"out_plan\":\"p1\",\"path\":\"...\",\"old_text\":\"...\",\"new_text\":\"...\",\"ev_var\":\"ev1\"}\n")
+    s.push("- {\"kind\":\"propose_command\",\"out_plan\":\"c1\",\"program\":\"nix\",\"args\":[\"flake\",\"update\"]}\n")
+    s.push("- {\"kind\":\"request_approval\",\"out_tok\":\"t1\",\"plan_var\":\"c1\"}\n")
+    s.push("- {\"kind\":\"with_transaction\",\"intent\":\"...\",\"assumptions\":[\"inv1\"],\"act\":[{\"kind\":\"run_command\",\"out_ev\":\"ev2\",\"plan_var\":\"c1\",\"tok_var\":\"t1\"}],\"observe\":[{\"kind\":\"observe_probe\",\"out_obs\":\"obs1\",\"probe\":\"command-exit-0\",\"target\":\"nix run .#default -- --test && nix build --no-link .#runtime\"}],\"expect\":\"exit 0\"}\n")
+    s.push("Static Lean 4 rules:\n")
+    s.push("1. `propose_edit` needs `ev_var` from `read_file` on the same `path`.\n")
+    s.push("2. `apply_edit` and `run_command` require `tok_var` from `request_approval` on the exact same `plan_var` (single-use).\n")
+    s.push("3. `with_transaction.observe` may ONLY contain `observe_probe` or `query_facts`.\n")
+    s
+}
+
+/// General task runner: worktree context projection -> LLM plan -> Lean 4 check_plan ->
+/// Blood `execute_checked_plan_json` -> XDG worktree overlay persistence -> Strange Loop retry.
+pub fn run_agent_task(
+    kernel_bin: str,
+    work_dir: str,
+    goal: str,
+    base_url: str,
+    model: str,
+) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    let id = resolve_git_identity(work_dir)
+    std.sys.Fs.make_dir_all(repo_shared_facts_dir(id))?
+    std.sys.Fs.make_dir_all(worktree_overlay_dir(id))?
+
+    let base_facts = load_or_build_base_index(work_dir, id)?
+    let dirty_facts = index_dirty_files(work_dir)?
+    let shared_facts = load_facts_jsonl(repo_shared_facts_path(id))?
+    let wt_facts = load_facts_jsonl(worktree_overlay_facts_path(id))?
+
+    let init_resps = kernel_rpc_batch(kernel_bin, [
+        rpc_apply_delta("codeIndex", base_facts),
+        rpc_apply_delta("codeOverlay", dirty_facts),
+        rpc_apply_delta("projectKnowledge", shared_facts),
+        rpc_apply_delta("worktreeOverlay", wt_facts),
+        rpc_query("active_invariants", ""),
+        rpc_query("stale_invariants", ""),
+    ])?
+    let active_json = if init_resps.len() >= 5 { init_resps[4].clone() } else { "{}" }
+    let stale_json = if init_resps.len() >= 6 { init_resps[5].clone() } else { "{}" }
+
+    let trace = "=== geb task ===\nworktree=${id.worktree_slug} (repo=${id.repo_slug}, head=${id.head_sha})\ngoal=$goal\nactive_invariants=$active_json\nstale_invariants=$stale_json\n"
+
+    let messages: Vec<LlmMessage> = [
+        LlmMessage { role: "system", content: task_system_prompt() },
+        LlmMessage {
+            role: "user",
+            content: "Active invariants: $active_json\nStale invariants: $stale_json\nGoal: $goal\nReturn ONLY `{\"steps\": [...]}`.",
+        },
+    ]
+
+    for turn in 1..=3 {
+        trace.push("\n--- turn $turn ---\n")
+        let raw = call_local_llm(base_url, model, messages)?
+        let json_str = extract_json_object(raw)
+        let steps_compact = try {
+            let cur = std.json.Cursor.new(std.bytes.of_str(json_str).view_of())
+            let raw_steps = std.text.from_utf8_slice(cur.field("steps")?.raw()?)?
+            std.json.Value.parse(raw_steps)?.encode()
+        } catch {
+            _ => ""
+        }
+        if steps_compact.is_empty() {
+            trace.push("parse_error=invalid JSON\n")
+            messages.push(LlmMessage { role: "assistant", content: raw })
+            messages.push(LlmMessage { role: "user", content: "Return ONLY valid JSON: {\"steps\": [...]}" })
+            continue
+        }
+        trace.push("steps=$steps_compact\n")
+
+        let check_req = "{\"op\":\"check_plan\",\"allowed\":[\"ReadFS\",\"WriteFS\",\"FactRead\",\"FactWrite\",\"Approval\",\"Observe\"],\"steps\":$steps_compact}"
+        let check_resps = kernel_rpc_batch(kernel_bin, [check_req])?
+        let check_resp = if check_resps.len() > 0 { check_resps[0].clone() } else { "{}" }
+        trace.push("lean_check=$check_resp\n")
+        if !check_resp.contains("\"ok\":true") {
+            messages.push(LlmMessage { role: "assistant", content: json_str })
+            messages.push(LlmMessage { role: "user", content: "Lean 4 rejected your plan: $check_resp. Fix and return ONLY JSON." })
+            continue
+        }
+
+        let log = fact_log_new()
+        let exec_res = execute_checked_plan_json(work_dir, "task-$turn", steps_compact, true, mut log)?
+        let overlay_path = worktree_overlay_facts_path(id)
+        persist_facts_jsonl(overlay_path, log.json_lines)?
+        trace.push("exec_ok=${exec_res.ok} rolled_back=${exec_res.rolled_back} summary=${exec_res.summary}\noverlay_facts=$overlay_path\n")
+
+        if exec_res.ok {
+            return trace
+        }
+        let all_wt = load_facts_jsonl(overlay_path)?
+        let q_resps = kernel_rpc_batch(kernel_bin, [
+            rpc_apply_delta("worktreeOverlay", all_wt),
+            rpc_query("disputed_assumptions", ""),
+        ])?
+        let disputed = if q_resps.len() >= 2 { q_resps[1].clone() } else { "{}" }
+        trace.push("lean_disputed=$disputed\n")
+        messages.push(LlmMessage { role: "assistant", content: json_str })
+        messages.push(LlmMessage { role: "user", content: "Execution rolled back (${exec_res.summary}). Disputed assumptions: $disputed. Revise and return ONLY JSON." })
+    }
+
+    trace.push("\noutcome=max-turns-reached\n")
+    trace
+}
+
 pub fn main() needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let args = std.os.args()
     if args.len() >= 3 && args[0] == "demo" {
@@ -200,6 +312,11 @@ pub fn main() needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std
         let (ok2, trace2) = run_eval_rollback_loop(args[1], std.path.join(args[2], "e2"), base_url, model)?
         let (ok3, trace3) = run_eval_context_projection(args[1], std.path.join(args[2], "e3"), base_url, model)?
         std.sys.Stdio.write_out("$trace1$trace2$trace3\nsummary: eval1=$ok1 eval2=$ok2 eval3=$ok3\n")?
+    } else if args.len() >= 4 && args[0] == "task" {
+        let base_url = if args.len() >= 5 { args[4].clone() } else { "http://dgx-spark.local:8888/v1" }
+        let model = if args.len() >= 6 { args[5].clone() } else { "NemoChonk-Nano-Heretic" }
+        let report = run_agent_task(args[1], args[2], args[3], base_url, model)?
+        std.sys.Stdio.write_out(report)?
     } else if args.len() >= 2 && args[0] == "worktree-info" {
         let id = resolve_git_identity(args[1])
         let out = "is_git=${id.is_git}\nrepo_slug=${id.repo_slug}\nworktree_slug=${id.worktree_slug}\nhead_sha=${id.head_sha}\nshared_facts=${repo_shared_facts_path(id)}\nworktree_overlay=${worktree_overlay_facts_path(id)}\nbase_index=${commit_base_index_path(id)}\ndirty_index=${worktree_dirty_index_path(id)}\n"
