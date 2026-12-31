@@ -106,10 +106,11 @@ pub fn run_live_llm_loop(
 
         let parsed = try {
             let cur = std.json.Cursor.new(std.bytes.of_str(json_str).view_of())
-            let steps_raw = std.text.from_utf8_slice(cur.field("steps")?.raw()?)?
+            let raw_steps = std.text.from_utf8_slice(cur.field("steps")?.raw()?)?
+            let steps_compact = std.json.Value.parse(raw_steps)?.encode()
             let new_content = cur.field("new_content")?.as_str()?
             let expected = cur.field("expected_substring")?.as_str()?
-            (steps_raw, new_content, expected)
+            (steps_compact, new_content, expected)
         } catch {
             _ => {
                 trace.push("parse_error=LLM did not return valid JSON with steps/new_content/expected_substring\n")
@@ -192,6 +193,12 @@ pub fn main() needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std
         let model = if args.len() >= 5 { args[4].clone() } else { "NemoChonk-Nano-Heretic" }
         let report = run_live_llm_loop(args[1], args[2], base_url, model)?
         std.sys.Stdio.write_out(report)?
+    } else if args.len() >= 3 && args[0] == "eval" {
+        let base_url = if args.len() >= 4 { args[3].clone() } else { "http://dgx-spark.local:8888/v1" }
+        let model = if args.len() >= 5 { args[4].clone() } else { "NemoChonk-Nano-Heretic" }
+        let (ok1, trace1) = run_eval_type_repair(args[1], base_url, model)?
+        let (ok2, trace2) = run_eval_rollback_loop(args[1], args[2], base_url, model)?
+        std.sys.Stdio.write_out("$trace1$trace2\nsummary: eval1=$ok1 eval2=$ok2\n")?
     } else {
         std.sys.Stdio.write_out(banner())?
     }

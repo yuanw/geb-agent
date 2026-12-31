@@ -87,32 +87,98 @@ pub fn observe_file_contains(obs_id: str, path: str, expected: str) -> Observati
     }
 }
 
-/// Real-world command probe: runs a command and observes whether it exits 0.
-pub fn observe_command_passes(obs_id: str, program: str, args: Vec<str>) -> Observation
+/// Real-world command probe: runs a command in `cwd` and observes whether it exits 0,
+/// capturing stdout/stderr into `Observation.summary` on failure.
+pub fn observe_command_passes(obs_id: str, cwd: str, program: str, args: Vec<str>) -> Observation
     needs { std.sys.Process }
 {
     let base = std.sys.command(program)
     let cmd = std.sys.Command {
         args: args.clone(),
+        cwd: cwd.clone(),
         ..base
     }
-    let ok = try {
-        let _ = std.sys.Process.run(cmd)?
-        true
+    let result = try {
+        let out = std.sys.Process.run(cmd)?
+        (true, "exit 0: ${out.stdout.trim()}")
     } catch {
-        _ => false
+        std.sys.Nonzero { output } => {
+            let detail = if !output.stderr.trim().is_empty() {
+                output.stderr.trim()
+            } else {
+                output.stdout.trim()
+            }
+            (false, "exit nonzero: $detail")
+        }
+        _ => (false, "command '$program' failed to start")
     }
-    let summary = if ok {
-        "command '$program' exited 0"
-    } else {
-        "command '$program' failed or exited non-zero"
-    }
+    let (ok, summary) = result
     Observation {
         obs_id: obs_id.clone(),
         probe: "command-exit-0",
         target: program.clone(),
         matched: ok,
         summary: summary,
+    }
+}
+
+pub struct CommandEditPlan {
+    pub plan_id: str,
+    pub assumption_id: str,
+    pub path: str,
+    pub new_content: str,
+    pub probe_cwd: str,
+    pub probe_program: str,
+    pub probe_args: Vec<str>,
+}
+
+/// Closed-loop transaction probed by a real external command (e.g. test runner).
+pub fn execute_command_transaction(
+    plan: CommandEditPlan,
+    policy: UndoPolicy,
+    mut log: FactLog,
+) -> TransactionResult
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let obs_id = "obs-${plan.plan_id}"
+    fact_log_push(
+        mut log,
+        json_plan_expectation(
+            plan.plan_id,
+            plan.assumption_id,
+            "command-exit-0",
+            plan.probe_program,
+            "exit 0",
+        ),
+    )
+
+    let undo = apply_file_edit(plan.path, plan.new_content)?
+    let obs = observe_command_passes(obs_id, plan.probe_cwd, plan.probe_program, plan.probe_args)
+
+    let obs_status = if obs.matched { "ok" } else { "error" }
+    fact_log_push(
+        mut log,
+        json_world_observation(obs.obs_id, obs.probe, obs.target, obs_status, obs.summary),
+    )
+
+    if obs.matched {
+        commit_undo(move undo)
+        fact_log_push(mut log, json_plan_outcome(plan.plan_id, obs.obs_id, "confirmed"))
+        TransactionResult { status: .Confirmed, observation: obs }
+    } else {
+        fact_log_push(mut log, json_plan_outcome(plan.plan_id, obs.obs_id, "violated"))
+        match policy {
+            .AutoRollback => {
+                rollback_undo(move undo)?
+                fact_log_push(mut log, json_plan_outcome(plan.plan_id, obs.obs_id, "rolled-back"))
+                TransactionResult { status: .RolledBack, observation: obs }
+            }
+            .KeepAndRecord => {
+                commit_undo(move undo)
+                TransactionResult { status: .ViolatedKept, observation: obs }
+            }
+        }
     }
 }
 

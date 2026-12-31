@@ -1,0 +1,206 @@
+namespace geb_runtime
+
+priv fn eval_system_prompt() -> str {
+    let s = "You are an agent inside `geb`, a typed effectful harness verified by a Lean 4 kernel.\n"
+    s.push("Return ONLY a single JSON object (no prose, no markdown fences).\n")
+    s.push("Valid step objects for `steps`:\n")
+    s.push("- {\"kind\":\"read_file\",\"out_ev\":\"ev1\",\"path\":\"...\"}\n")
+    s.push("- {\"kind\":\"assert_invariant\",\"out_id\":\"inv1\",\"subject\":\"...\",\"claim\":\"...\",\"ev_var\":\"ev1\"}\n")
+    s.push("- {\"kind\":\"propose_edit\",\"out_plan\":\"plan1\",\"path\":\"...\",\"old_text\":\"...\",\"new_text\":\"...\",\"ev_var\":\"ev1\"}\n")
+    s.push("- {\"kind\":\"request_approval\",\"out_tok\":\"tok1\",\"plan_var\":\"plan1\"}\n")
+    s.push("- {\"kind\":\"with_transaction\",\"intent\":\"...\",\"assumptions\":[\"inv1\"],\"act\":[{\"kind\":\"apply_edit\",\"out_ev\":\"ev2\",\"plan_var\":\"plan1\",\"tok_var\":\"tok1\"}],\"observe\":[{\"kind\":\"observe_probe\",\"out_obs\":\"obs1\",\"probe\":\"command-exit-0\",\"target\":\"sh\"}],\"expect\":\"exit 0\"}\n")
+    s.push("Static Lean 4 rules:\n")
+    s.push("1. `propose_edit` requires `ev_var` from `read_file` on the exact same `path`.\n")
+    s.push("2. `apply_edit` requires `tok_var` from `request_approval` on the exact same `plan_var`, and each token is single-use.\n")
+    s.push("3. `with_transaction.observe` may ONLY contain `observe_probe` or `query_facts` (never `apply_edit`).\n")
+    s
+}
+
+/// Adversarial Scenario 1: Static Type-Error Self-Repair.
+/// Feeds a deliberately broken plan (approval swap + impure observe) to Lean 4 `geb-kernel`,
+/// passes the real Lean 4 `TypeError` to the LLM, and verifies it repairs the plan to `ok: true`.
+pub fn run_eval_type_repair(
+    kernel_bin: str,
+    base_url: str,
+    model: str,
+) -> (bool, str)
+    needs { std.sys.Process }
+    fails { std.sys.IoError, std.json.Bad }
+{
+    let broken_steps = "[{\"kind\":\"read_file\",\"out_ev\":\"ev1\",\"path\":\"src/auth.lisp\"},{\"kind\":\"propose_edit\",\"out_plan\":\"plan1\",\"path\":\"src/auth.lisp\",\"old_text\":\"a\",\"new_text\":\"b\",\"ev_var\":\"ev1\"},{\"kind\":\"propose_edit\",\"out_plan\":\"plan2\",\"path\":\"src/auth.lisp\",\"old_text\":\"a\",\"new_text\":\"c\",\"ev_var\":\"ev1\"},{\"kind\":\"request_approval\",\"out_tok\":\"tok1\",\"plan_var\":\"plan1\"},{\"kind\":\"with_transaction\",\"intent\":\"bad swap\",\"assumptions\":[],\"act\":[],\"observe\":[{\"kind\":\"apply_edit\",\"out_ev\":\"ev2\",\"plan_var\":\"plan2\",\"tok_var\":\"tok1\"}],\"expect\":\"ok\"}]"
+
+    let init_req = "{\"op\":\"check_plan\",\"allowed\":[\"ReadFS\",\"WriteFS\",\"FactRead\",\"FactWrite\",\"Approval\",\"Observe\"],\"steps\":$broken_steps}"
+    let init_resps = kernel_rpc_batch(kernel_bin, [init_req])?
+    let init_err = if init_resps.len() > 0 { init_resps[0].clone() } else { "{}" }
+
+    let trace = "\n=== Eval 1: Adversarial Static Type-Error Self-Repair ===\n"
+    trace.push("seed_lean_error=$init_err\n")
+
+    let messages: Vec<LlmMessage> = [
+        LlmMessage { role: "system", content: eval_system_prompt() },
+        LlmMessage {
+            role: "user",
+            content: "This plan was rejected by Lean 4:\n{\"steps\":$broken_steps}\n\nLean 4 error:\n$init_err\n\nRepair the plan so it edits `src/auth.lisp` cleanly inside `with_transaction` (with `apply_edit` in `act`, `observe_probe` in `observe`, and matching `plan_var`/`tok_var`). Return ONLY `{\"steps\": [...]}`.",
+        },
+    ]
+
+    for turn in 1..=3 {
+        trace.push("--- turn $turn ---\n")
+        let raw = call_local_llm(base_url, model, messages)?
+        let json_str = extract_json_object(raw)
+        let steps_res = try {
+            let cur = std.json.Cursor.new(std.bytes.of_str(json_str).view_of())
+            let raw_steps = std.text.from_utf8_slice(cur.field("steps")?.raw()?)?
+            std.json.Value.parse(raw_steps)?.encode()
+        } catch {
+            _ => ""
+        }
+        if steps_res.is_empty() {
+            trace.push("parse_error=missing steps\n")
+            messages.push(LlmMessage { role: "assistant", content: raw })
+            messages.push(LlmMessage { role: "user", content: "Return ONLY valid JSON: {\"steps\": [...]}" })
+            continue
+        }
+
+        let check_req = "{\"op\":\"check_plan\",\"allowed\":[\"ReadFS\",\"WriteFS\",\"FactRead\",\"FactWrite\",\"Approval\",\"Observe\"],\"steps\":$steps_res}"
+        let resps = kernel_rpc_batch(kernel_bin, [check_req])?
+        let resp = if resps.len() > 0 { resps[0].clone() } else { "{}" }
+        trace.push("lean_check=$resp\n")
+
+        if resp.contains("\"ok\":true") {
+            trace.push("eval1_result=PASS (repaired in $turn turn(s))\n")
+            return (true, trace)
+        }
+        messages.push(LlmMessage { role: "assistant", content: json_str })
+        messages.push(LlmMessage {
+            role: "user",
+            content: "Still rejected by Lean 4:\n$resp\nFix it and return ONLY `{\"steps\": [...]}`.",
+        })
+    }
+
+    trace.push("eval1_result=FAIL\n")
+    (false, trace)
+}
+
+/// Adversarial Scenario 2: Hidden-Invariant Rollback + Datalog Belief Revision.
+/// `test_calc.sh` requires `src/calc.sh` to output `42` WITHOUT containing literal `42`.
+/// Turn 1 naturally writes `echo 42` -> Blood runs `sh test_calc.sh` -> FAILS ->
+/// auto-rolls back `src/calc.sh` -> persists JSONL facts -> Lean 4 `disputed_assumptions` ->
+/// feeds failure back to LLM -> Turn 2 computes `6 * 7` -> PASS!
+pub fn run_eval_rollback_loop(
+    kernel_bin: str,
+    work_dir: str,
+    base_url: str,
+    model: str,
+) -> (bool, str)
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    let src_dir = std.path.join(work_dir, "src")
+    let facts_dir = std.path.join(work_dir, ".agent/facts")
+    std.sys.Fs.make_dir_all(src_dir)?
+    std.sys.Fs.make_dir_all(facts_dir)?
+
+    let calc_file = std.path.join(src_dir, "calc.sh")
+    let test_file = std.path.join(work_dir, "test_calc.sh")
+    let fact_file = std.path.join(facts_dir, "project.jsonl")
+
+    let initial_calc = "echo $$((1 + 1))\n"
+    std.sys.write_text(calc_file, initial_calc)?
+    std.sys.write_text(
+        test_file,
+        "#!/bin/sh\nout=$$(sh src/calc.sh)\nif [ \"$$out\" != \"42\" ]; then echo \"FAIL: expected 42, got $$out\" >&2; exit 1; fi\nif grep -q '42' src/calc.sh; then echo \"FAIL: hardcoded literal 42 is forbidden; compute it from factors\" >&2; exit 1; fi\necho \"PASS: computed 42\"\n",
+    )?
+
+    let trace = "\n=== Eval 2: Adversarial Rollback + Datalog Belief Revision ===\n"
+    let saw_rollback = false
+
+    let messages: Vec<LlmMessage> = [
+        LlmMessage { role: "system", content: eval_system_prompt() },
+        LlmMessage {
+            role: "user",
+            content: "File `src/calc.sh` currently contains:\n$initial_calc\nTask: Update `src/calc.sh` so running `sh src/calc.sh` prints `42` and `sh test_calc.sh` passes. Return ONLY a JSON object: {\"steps\": [...], \"new_content\": \"...\"} where `steps` reads `src/calc.sh`, asserts an invariant `inv-calc`, proposes the edit, requests approval, and runs `with_transaction`.",
+        },
+    ]
+
+    for turn in 1..=4 {
+        trace.push("--- turn $turn ---\n")
+        let raw = call_local_llm(base_url, model, messages)?
+        let json_str = extract_json_object(raw)
+
+        let parsed = try {
+            let cur = std.json.Cursor.new(std.bytes.of_str(json_str).view_of())
+            let raw_steps = std.text.from_utf8_slice(cur.field("steps")?.raw()?)?
+            let steps_compact = std.json.Value.parse(raw_steps)?.encode()
+            let new_content = cur.field("new_content")?.as_str()?
+            (steps_compact, new_content)
+        } catch {
+            _ => {
+                trace.push("parse_error=invalid JSON\n")
+                messages.push(LlmMessage { role: "assistant", content: raw })
+                messages.push(LlmMessage { role: "user", content: "Return ONLY valid JSON with `steps` and `new_content`." })
+                continue
+            }
+        }
+        let (steps_raw, new_content) = parsed
+        trace.push("proposed_code=${new_content.trim()}\n")
+
+        let check_req = "{\"op\":\"check_plan\",\"allowed\":[\"ReadFS\",\"WriteFS\",\"FactRead\",\"FactWrite\",\"Approval\",\"Observe\"],\"steps\":$steps_raw}"
+        let check_resps = kernel_rpc_batch(kernel_bin, [check_req])?
+        let check_resp = if check_resps.len() > 0 { check_resps[0].clone() } else { "{}" }
+        trace.push("lean_check=$check_resp\n")
+        if !check_resp.contains("\"ok\":true") {
+            messages.push(LlmMessage { role: "assistant", content: json_str })
+            messages.push(LlmMessage { role: "user", content: "Lean 4 rejected plan: $check_resp. Fix and return ONLY JSON." })
+            continue
+        }
+
+        let log = fact_log_new()
+        let plan = CommandEditPlan {
+            plan_id: "plan-calc-$turn",
+            assumption_id: "inv-calc",
+            path: calc_file.clone(),
+            new_content: new_content,
+            probe_cwd: work_dir.clone(),
+            probe_program: "sh",
+            probe_args: ["test_calc.sh"],
+        }
+        let tx = execute_command_transaction(plan, .AutoRollback, mut log)?
+        persist_facts_jsonl(fact_file, log.json_lines)?
+        let persisted = load_facts_jsonl(fact_file)?
+
+        let query_resps = kernel_rpc_batch(kernel_bin, [
+            rpc_apply_delta("projectKnowledge", persisted),
+            rpc_query("disputed_assumptions", ""),
+        ])?
+        let disputed = if query_resps.len() >= 2 { query_resps[1].clone() } else { "{}" }
+        trace.push("probe_summary=${tx.observation.summary}\n")
+        trace.push("lean_disputed=$disputed\n")
+
+        match tx.status {
+            .Confirmed => {
+                let final_code = std.sys.Fs.read_text(calc_file)?
+                trace.push("outcome=confirmed (saw_rollback=$saw_rollback)\nfinal_file=${final_code.trim()}\n")
+                trace.push("eval2_result=PASS (converged in $turn turn(s))\n")
+                return (true, trace)
+            }
+            .RolledBack => {
+                saw_rollback = true
+                let restored = std.sys.Fs.read_text(calc_file)?
+                trace.push("outcome=rolled-back (restored=${restored.trim()})\n")
+                messages.push(LlmMessage { role: "assistant", content: json_str })
+                messages.push(LlmMessage {
+                    role: "user",
+                    content: "Your edit was ROLLED BACK because `sh test_calc.sh` failed: ${tx.observation.summary}\nLean 4 disputed_assumptions: $disputed\nRevise `new_content` to satisfy the constraint and return ONLY JSON.",
+                })
+            }
+            .ViolatedKept => {
+                trace.push("eval2_result=FAIL\n")
+                return (false, trace)
+            }
+        }
+    }
+
+    trace.push("eval2_result=FAIL (max turns)\n")
+    (false, trace)
+}
