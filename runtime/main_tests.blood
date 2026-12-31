@@ -1,0 +1,5 @@
+namespace geb_runtime
+
+test "banner formats version" {
+    assert banner() == "geb-runtime 0.1.0\n"
+}
