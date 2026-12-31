@@ -69,3 +69,23 @@ test "llm_client builds chat request and strips markdown fences" {
     let resp = "{\"choices\":[{\"message\":{\"content\":\"{\\\"ok\\\":true}\"}}]}"
     assert extract_assistant_content(resp)? == "{\"ok\":true}"
 }
+
+test "indexer emits code/file hashes and transitive code/calls edges" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("repo/src")?
+        std.sys.write_text("repo/src/api.lisp", "(defun api/handler ()\n  (auth/refresh))\n")?
+        std.sys.write_text("repo/src/auth.lisp", "(defun auth/refresh ()\n  (cache/put))\n")?
+        std.sys.write_text("repo/src/cache.lisp", "(defun cache/put ()\n  :ok)\n")?
+
+        let facts = index_workspace("repo")?
+        let joined = std.text.join(facts, "\n")
+        assert joined.contains("\"kind\":\"code/file\"")
+        assert joined.contains("\"path\":\"src/api.lisp\"")
+        assert joined.contains("\"caller\":\"api/handler\",\"callee\":\"auth/refresh\"")
+        assert joined.contains("\"caller\":\"auth/refresh\",\"callee\":\"cache/put\"")
+
+        let h1 = content_hash("(defun cache/put () :ok)")
+        let h2 = content_hash("(defun cache/put () :changed)")
+        assert h1 != h2
+    }
+}

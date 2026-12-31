@@ -1,5 +1,53 @@
 namespace geb_runtime
 
+/// Encode a `code/file` fact matching Lean 4 `Geb.Protocol.parseFact`.
+pub fn json_code_file(path: str, sha256: str, lang: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("kind", "code/file")
+    w.field_str("path", path)
+    w.field_str("sha256", sha256)
+    w.field_str("lang", lang)
+    w.end_object()
+    w.finish()
+}
+
+/// Encode a `code/calls` fact matching Lean 4 `Geb.Protocol.parseFact`.
+pub fn json_code_calls(caller: str, callee: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("kind", "code/calls")
+    w.field_str("caller", caller)
+    w.field_str("callee", callee)
+    w.end_object()
+    w.finish()
+}
+
+/// Encode a `world/file-evidence` fact matching Lean 4 `Geb.Protocol.parseFact`.
+pub fn json_world_file_evidence(ev_id: str, path: str, sha256: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("kind", "world/file-evidence")
+    w.field_str("ev_id", ev_id)
+    w.field_str("path", path)
+    w.field_str("sha256", sha256)
+    w.end_object()
+    w.finish()
+}
+
+/// Encode an `agent/invariant` fact matching Lean 4 `Geb.Protocol.parseFact`.
+pub fn json_agent_invariant(id: str, subject: str, claim: str, ev_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("kind", "agent/invariant")
+    w.field_str("id", id)
+    w.field_str("subject", subject)
+    w.field_str("claim", claim)
+    w.field_str("ev_id", ev_id)
+    w.end_object()
+    w.finish()
+}
+
 /// Encode a `plan/expectation` fact matching Lean 4 `Geb.Protocol.parseFact`.
 pub fn json_plan_expectation(
     plan_id: str,

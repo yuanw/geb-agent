@@ -197,8 +197,9 @@ pub fn main() needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std
         let base_url = if args.len() >= 4 { args[3].clone() } else { "http://dgx-spark.local:8888/v1" }
         let model = if args.len() >= 5 { args[4].clone() } else { "NemoChonk-Nano-Heretic" }
         let (ok1, trace1) = run_eval_type_repair(args[1], base_url, model)?
-        let (ok2, trace2) = run_eval_rollback_loop(args[1], args[2], base_url, model)?
-        std.sys.Stdio.write_out("$trace1$trace2\nsummary: eval1=$ok1 eval2=$ok2\n")?
+        let (ok2, trace2) = run_eval_rollback_loop(args[1], std.path.join(args[2], "e2"), base_url, model)?
+        let (ok3, trace3) = run_eval_context_projection(args[1], std.path.join(args[2], "e3"), base_url, model)?
+        std.sys.Stdio.write_out("$trace1$trace2$trace3\nsummary: eval1=$ok1 eval2=$ok2 eval3=$ok3\n")?
     } else {
         std.sys.Stdio.write_out(banner())?
     }

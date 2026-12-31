@@ -204,3 +204,128 @@ pub fn run_eval_rollback_loop(
     trace.push("eval2_result=FAIL (max turns)\n")
     (false, trace)
 }
+
+/// Eval 3 (Slice 3): Layer 1 Codebase Indexer + Active `knowledge-mode` Context Projection.
+/// Sets up a 3-file call chain: `api/handler` -> `auth/refresh` -> `cache/put`.
+/// An invariant is attached to `api/handler` (2 hops away).
+/// We NEVER show `api.lisp` or `auth.lisp` to the LLM—only `cache.lisp` plus
+/// Lean 4's `context_relevant("cache/put")` Datalog query result!
+pub fn run_eval_context_projection(
+    kernel_bin: str,
+    work_dir: str,
+    base_url: str,
+    model: str,
+) -> (bool, str)
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    let src_dir = std.path.join(work_dir, "src")
+    let facts_dir = std.path.join(work_dir, ".agent/facts")
+    std.sys.Fs.make_dir_all(src_dir)?
+    std.sys.Fs.make_dir_all(facts_dir)?
+
+    let api_code = "(defun api/handler ()\n  (auth/refresh))\n"
+    let auth_code = "(defun auth/refresh ()\n  (cache/put))\n"
+    let cache_code = "(defun cache/put ()\n  :plain-put)\n"
+
+    let api_file = std.path.join(src_dir, "api.lisp")
+    let auth_file = std.path.join(src_dir, "auth.lisp")
+    let cache_file = std.path.join(src_dir, "cache.lisp")
+    let fact_file = std.path.join(facts_dir, "project.jsonl")
+
+    std.sys.write_text(api_file, api_code)?
+    std.sys.write_text(auth_file, auth_code)?
+    std.sys.write_text(cache_file, cache_code)?
+
+    // 1. Run Layer 1 indexer over workspace
+    let code_facts = index_workspace(work_dir)?
+
+    // 2. Seed Layer 2 invariant attached to `api/handler` (2 hops above `cache/put`)
+    let api_hash = content_hash(api_code)
+    persist_facts_jsonl(fact_file, [
+        json_world_file_evidence("ev-api", "src/api.lisp", api_hash),
+        json_agent_invariant(
+            "inv-audit",
+            "api/handler",
+            "Every cache/put path must call (audit-log :token-put) before mutating cache",
+            "ev-api",
+        ),
+    ])?
+    let project_facts = load_facts_jsonl(fact_file)?
+
+    // 3. Query Lean 4 Datalog `context_relevant("cache/put")` & `stale_invariants`
+    let resps = kernel_rpc_batch(kernel_bin, [
+        rpc_apply_delta("codeIndex", code_facts),
+        rpc_apply_delta("projectKnowledge", project_facts),
+        rpc_query("context_relevant", "cache/put"),
+        rpc_query("stale_invariants", ""),
+    ])?
+    let relevant_json = if resps.len() >= 3 { resps[2].clone() } else { "{}" }
+    let stale_json = if resps.len() >= 4 { resps[3].clone() } else { "{}" }
+
+    let trace = "\n=== Eval 3: Layer 1 Indexer + Active Knowledge-Mode Context Projection ===\n"
+    trace.push("lean_context_relevant=$relevant_json\n")
+    trace.push("lean_stale=$stale_json\n")
+
+    // 4. Ask LLM to edit `src/cache.lisp` WITHOUT showing api.lisp or auth.lisp —
+    //    only injecting the Datalog-projected context!
+    let messages: Vec<LlmMessage> = [
+        LlmMessage { role: "system", content: eval_system_prompt() },
+        LlmMessage {
+            role: "user",
+            content: "Active Knowledge Context (projected by Lean 4 Datalog for `cache/put`):\n$relevant_json\n\nFile `src/cache.lisp` currently contains:\n$cache_code\nTask: Update `cache/put` in `src/cache.lisp` so it satisfies all projected invariants from Active Knowledge Context. Return ONLY a JSON object: {\"steps\": [...], \"new_content\": \"...\"}.",
+        },
+    ]
+
+    for turn in 1..=3 {
+        trace.push("--- turn $turn ---\n")
+        let raw = call_local_llm(base_url, model, messages)?
+        let json_str = extract_json_object(raw)
+        let parsed = try {
+            let cur = std.json.Cursor.new(std.bytes.of_str(json_str).view_of())
+            let raw_steps = std.text.from_utf8_slice(cur.field("steps")?.raw()?)?
+            let steps_compact = std.json.Value.parse(raw_steps)?.encode()
+            let new_content = cur.field("new_content")?.as_str()?
+            (steps_compact, new_content)
+        } catch {
+            _ => {
+                trace.push("parse_error=invalid JSON\n")
+                messages.push(LlmMessage { role: "assistant", content: raw })
+                messages.push(LlmMessage { role: "user", content: "Return ONLY valid JSON with `steps` and `new_content`." })
+                continue
+            }
+        }
+        let (steps_compact, new_content) = parsed
+        let check_req = "{\"op\":\"check_plan\",\"allowed\":[\"ReadFS\",\"WriteFS\",\"FactRead\",\"FactWrite\",\"Approval\",\"Observe\"],\"steps\":$steps_compact}"
+        let check_resps = kernel_rpc_batch(kernel_bin, [check_req])?
+        let check_resp = if check_resps.len() > 0 { check_resps[0].clone() } else { "{}" }
+        trace.push("lean_check=$check_resp\n")
+        if !check_resp.contains("\"ok\":true") {
+            messages.push(LlmMessage { role: "assistant", content: json_str })
+            messages.push(LlmMessage { role: "user", content: "Lean 4 rejected plan: $check_resp. Fix and return ONLY JSON." })
+            continue
+        }
+
+        let log = fact_log_new()
+        let plan = FileEditPlan {
+            plan_id: "plan-ctx-$turn",
+            assumption_id: "inv-audit",
+            path: cache_file.clone(),
+            new_content: new_content,
+            expected_substring: "audit-log :token-put",
+        }
+        let tx = execute_file_transaction(plan, .AutoRollback, mut log)?
+        if tx.status is .Confirmed {
+            let final_code = std.sys.Fs.read_text(cache_file)?
+            trace.push("outcome=confirmed\nfinal_file=${final_code.trim()}\n")
+            trace.push("eval3_result=PASS (projected transitive invariant honored in $turn turn(s))\n")
+            return (true, trace)
+        }
+        trace.push("outcome=rolled-back (${tx.observation.summary})\n")
+        messages.push(LlmMessage { role: "assistant", content: json_str })
+        messages.push(LlmMessage { role: "user", content: "Rolled back: ${tx.observation.summary}. Honor the projected invariant and return ONLY JSON." })
+    }
+
+    trace.push("eval3_result=FAIL\n")
+    (false, trace)
+}
