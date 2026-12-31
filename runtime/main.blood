@@ -4,6 +4,65 @@ pub fn banner() -> str {
     "geb-runtime 0.1.0\n"
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(banner())?
+/// End-to-end Strange Loop demonstration:
+///   1. Ask Lean 4 `geb-kernel --rpc` to verify a read-only violation AND a valid plan.
+///   2. Execute a file transaction in `work_dir` that fails its expectation and auto-rolls back.
+///   3. Persist the resulting JSONL facts to `<work_dir>/.agent/facts/project.jsonl`.
+///   4. Reload facts from disk, send them to `geb-kernel --rpc`, and query `disputed_assumptions`.
+pub fn run_strange_loop_demo(kernel_bin: str, work_dir: str) -> str
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let src_dir = std.path.join(work_dir, "src")
+    let facts_dir = std.path.join(work_dir, ".agent/facts")
+    std.sys.Fs.make_dir_all(src_dir)?
+    std.sys.Fs.make_dir_all(facts_dir)?
+
+    let target_file = std.path.join(src_dir, "auth.lisp")
+    let fact_file = std.path.join(facts_dir, "project.jsonl")
+    std.sys.write_text(target_file, "(defun refresh () :safe-original)")?
+
+    // Object level: execute a transaction whose edit violates its expectation -> auto-rollback.
+    let log = fact_log_new()
+    let plan = FileEditPlan {
+        plan_id: "plan-loop-1",
+        assumption_id: "inv-lock-42",
+        path: target_file.clone(),
+        new_content: "(defun refresh () :missing-lock)",
+        expected_substring: "with-lock *session-lock*",
+    }
+    let tx = execute_file_transaction(plan, .AutoRollback, mut log)?
+    persist_facts_jsonl(fact_file, log.json_lines)?
+
+    // Reload from Git-trackable JSONL and feed UP to the Lean 4 meta-level kernel.
+    let persisted = load_facts_jsonl(fact_file)?
+    let reqs: Vec<str> = [
+        "{\"op\":\"ping\"}",
+        "{\"op\":\"check_plan\",\"allowed\":[\"ReadFS\"],\"steps\":[{\"kind\":\"read_file\",\"out_ev\":\"ev1\",\"path\":\"a.lisp\"},{\"kind\":\"propose_edit\",\"out_plan\":\"p1\",\"path\":\"a.lisp\",\"old_text\":\"a\",\"new_text\":\"b\",\"ev_var\":\"ev1\"},{\"kind\":\"request_approval\",\"out_tok\":\"t1\",\"plan_var\":\"p1\"}]}",
+        rpc_apply_delta("projectKnowledge", persisted),
+        rpc_query("disputed_assumptions", ""),
+    ]
+    let resps = kernel_rpc_batch(kernel_bin, reqs)?
+
+    let restored = std.sys.Fs.read_text(target_file)?
+    let status_str = match tx.status {
+        .Confirmed => "confirmed"
+        .ViolatedKept => "violated-kept"
+        .RolledBack => "rolled-back"
+    }
+    let out = "status=$status_str\nrestored=$restored\n"
+    for r in resps {
+        out.push("rpc=$r\n")
+    }
+    out
+}
+
+pub fn main() needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    if args.len() >= 3 && args[0] == "demo" {
+        let report = run_strange_loop_demo(args[1], args[2])?
+        std.sys.Stdio.write_out(report)?
+    } else {
+        std.sys.Stdio.write_out(banner())?
+    }
 }

@@ -1,0 +1,54 @@
+namespace geb_runtime
+
+/// Build an `apply_delta` RPC line from pre-encoded JSON fact strings.
+pub fn rpc_apply_delta(layer: str, fact_jsons: Vec<str>) -> str {
+    let body = std.text.join(fact_jsons, ",")
+    "{\"op\":\"apply_delta\",\"layer\":\"$layer\",\"assertions\":[$body]}"
+}
+
+/// Build a `query` RPC line for the Lean 4 Datalog engine.
+pub fn rpc_query(name: str, target: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("op", "query")
+    w.field_str("name", name)
+    if !target.is_empty() {
+        w.field_str("target", target)
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Send a batch of JSON-line RPC requests to `geb-kernel --rpc` over stdio
+/// and collect the JSON-line responses.
+pub fn kernel_rpc_batch(kernel_bin: str, requests: Vec<str>) -> Vec<str>
+    needs { std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let base = std.sys.command(kernel_bin)
+    let cmd = std.sys.Command {
+        args: ["--rpc"],
+        ..base
+    }
+    let child = std.sys.spawn_stdin(cmd)?
+    let payload = std.bytes.Bytes.new()
+    for req in requests {
+        payload.push_str(req)
+        payload.push_byte('\n')
+    }
+    child.write_all(payload.view_of()) catch {
+        err => {
+            child.abort()
+            fail err
+        }
+    }
+    let out = child.close()?
+    let responses: Vec<str> = []
+    for line in out.stdout.lines() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() {
+            responses.push(trimmed)
+        }
+    }
+    responses
+}

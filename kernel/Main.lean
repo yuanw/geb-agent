@@ -104,9 +104,31 @@ private def runTests : IO Unit := do
   assertTrue "disputedAssumptions flags falsified invariant"
     ((disputedAssumptions db2).any (·.assumptionId == "inv-auth"))
 
+  -- 7. JSON-lines RPC round-trip
+  let (dbRpc1, respPing) := handleRpcLine {} "{\"op\":\"ping\"}"
+  assertTrue "rpc ping returns ok" ((respPing.splitOn "\"ok\":true").length > 1)
+  let (_, respCheck) := handleRpcLine dbRpc1
+    "{\"op\":\"check_plan\",\"allowed\":[\"ReadFS\"],\"steps\":[{\"kind\":\"read_file\",\"out_ev\":\"ev1\",\"path\":\"a.lisp\"}]}"
+  assertTrue "rpc check_plan returns ok" ((respCheck.splitOn "\"ok\":true").length > 1)
+
   IO.println "All geb-kernel tests passed."
+
+partial def runRpcLoop (db : FactStore) : IO Unit := do
+  let stdin ← IO.getStdin
+  let line ← stdin.getLine
+  if line.isEmpty then
+    return ()
+  let trimmed := line.trimAscii.toString
+  if trimmed.isEmpty then
+    runRpcLoop db
+  else
+    let (db', resp) := handleRpcLine db trimmed
+    IO.println resp
+    (← IO.getStdout).flush
+    runRpcLoop db'
 
 def main (args : List String) : IO Unit := do
   match args with
   | ["--test"] => runTests
-  | _ => IO.println s!"geb-kernel {Geb.version} (pass --test to run self-tests)"
+  | ["--rpc"] => runRpcLoop {}
+  | _ => IO.println s!"geb-kernel {Geb.version} (use --test or --rpc)"
