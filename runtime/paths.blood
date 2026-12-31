@@ -1,0 +1,91 @@
+namespace geb_runtime
+
+priv fn non_empty_env(key: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var(key) is .Some(v) {
+        let trimmed = v.trim()
+        if !trimmed.is_empty() {
+            return .Some(trimmed)
+        }
+    }
+    .None
+}
+
+priv fn home_dir() -> str needs { std.sys.Env } {
+    non_empty_env("HOME") ?? "."
+}
+
+/// XDG config directory: `$GEB_HOME/config` -> `$XDG_CONFIG_HOME/geb` -> `$HOME/.config/geb`.
+pub fn geb_config_dir() -> str needs { std.sys.Env } {
+    if non_empty_env("GEB_HOME") is .Some(h) {
+        return std.path.join(h, "config")
+    }
+    if non_empty_env("XDG_CONFIG_HOME") is .Some(xdg) {
+        return std.path.join(xdg, "geb")
+    }
+    std.path.join(home_dir(), ".config/geb")
+}
+
+/// XDG data directory: `$GEB_HOME/data` -> `$XDG_DATA_HOME/geb` -> `$HOME/.local/share/geb`.
+pub fn geb_data_dir() -> str needs { std.sys.Env } {
+    if non_empty_env("GEB_HOME") is .Some(h) {
+        return std.path.join(h, "data")
+    }
+    if non_empty_env("XDG_DATA_HOME") is .Some(xdg) {
+        return std.path.join(xdg, "geb")
+    }
+    std.path.join(home_dir(), ".local/share/geb")
+}
+
+/// XDG cache directory: `$GEB_HOME/cache` -> `$XDG_CACHE_HOME/geb` -> `$HOME/.cache/geb`.
+pub fn geb_cache_dir() -> str needs { std.sys.Env } {
+    if non_empty_env("GEB_HOME") is .Some(h) {
+        return std.path.join(h, "cache")
+    }
+    if non_empty_env("XDG_CACHE_HOME") is .Some(xdg) {
+        return std.path.join(xdg, "geb")
+    }
+    std.path.join(home_dir(), ".cache/geb")
+}
+
+/// XDG state directory: `$GEB_HOME/state` -> `$XDG_STATE_HOME/geb` -> `$HOME/.local/state/geb`.
+pub fn geb_state_dir() -> str needs { std.sys.Env } {
+    if non_empty_env("GEB_HOME") is .Some(h) {
+        return std.path.join(h, "state")
+    }
+    if non_empty_env("XDG_STATE_HOME") is .Some(xdg) {
+        return std.path.join(xdg, "geb")
+    }
+    std.path.join(home_dir(), ".local/state/geb")
+}
+
+/// Deterministic, filesystem-safe slug for a workspace path (no repo pollution).
+pub fn project_slug(work_dir: str) -> str {
+    let norm = std.path.normalize(work_dir)
+    let h = std.hash.xxh64(std.bytes.of_str(norm).view_of(), 0)
+    let parts = norm.split("/")
+    let leaf = if parts.len() > 0 {
+        let last = parts[parts.len() - 1].trim()
+        if last.is_empty() { "root" } else { last }
+    } else {
+        "root"
+    }
+    "$leaf-$h"
+}
+
+/// Layer 2 durable project facts path: `<data_dir>/projects/<slug>/facts.jsonl`.
+pub fn project_facts_dir(work_dir: str) -> str needs { std.sys.Env } {
+    std.path.join(geb_data_dir(), std.path.join("projects", project_slug(work_dir)))
+}
+
+pub fn project_facts_path(work_dir: str) -> str needs { std.sys.Env } {
+    std.path.join(project_facts_dir(work_dir), "facts.jsonl")
+}
+
+/// Layer 1 ephemeral code index cache path: `<cache_dir>/projects/<slug>/code-index.jsonl`.
+pub fn project_cache_dir(work_dir: str) -> str needs { std.sys.Env } {
+    std.path.join(geb_cache_dir(), std.path.join("projects", project_slug(work_dir)))
+}
+
+pub fn project_code_index_path(work_dir: str) -> str needs { std.sys.Env } {
+    std.path.join(project_cache_dir(work_dir), "code-index.jsonl")
+}

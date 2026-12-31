@@ -89,3 +89,12 @@ test "indexer emits code/file hashes and transitive code/calls edges" {
         assert h1 != h2
     }
 }
+
+test "project_slug is deterministic and isolates workspaces" {
+    let s1 = project_slug("/Users/yuan/workspaces/geb")
+    let s2 = project_slug("/Users/yuan/workspaces/geb/")
+    let s3 = project_slug("/Users/yuan/workspaces/other")
+    assert s1.starts_with("geb-")
+    assert s1 == s2
+    assert s1 != s3
+}

@@ -93,17 +93,17 @@ pub fn run_eval_rollback_loop(
     base_url: str,
     model: str,
 ) -> (bool, str)
-    needs { std.sys.Fs, std.sys.Process }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
     fails { std.sys.IoError, std.Malformed, std.json.Bad }
 {
     let src_dir = std.path.join(work_dir, "src")
-    let facts_dir = std.path.join(work_dir, ".agent/facts")
+    let facts_dir = project_facts_dir(work_dir)
     std.sys.Fs.make_dir_all(src_dir)?
     std.sys.Fs.make_dir_all(facts_dir)?
 
     let calc_file = std.path.join(src_dir, "calc.sh")
     let test_file = std.path.join(work_dir, "test_calc.sh")
-    let fact_file = std.path.join(facts_dir, "project.jsonl")
+    let fact_file = project_facts_path(work_dir)
 
     let initial_calc = "echo $$((1 + 1))\n"
     std.sys.write_text(calc_file, initial_calc)?
@@ -216,13 +216,15 @@ pub fn run_eval_context_projection(
     base_url: str,
     model: str,
 ) -> (bool, str)
-    needs { std.sys.Fs, std.sys.Process }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
     fails { std.sys.IoError, std.Malformed, std.json.Bad }
 {
     let src_dir = std.path.join(work_dir, "src")
-    let facts_dir = std.path.join(work_dir, ".agent/facts")
+    let facts_dir = project_facts_dir(work_dir)
+    let cache_dir = project_cache_dir(work_dir)
     std.sys.Fs.make_dir_all(src_dir)?
     std.sys.Fs.make_dir_all(facts_dir)?
+    std.sys.Fs.make_dir_all(cache_dir)?
 
     let api_code = "(defun api/handler ()\n  (auth/refresh))\n"
     let auth_code = "(defun auth/refresh ()\n  (cache/put))\n"
@@ -231,14 +233,16 @@ pub fn run_eval_context_projection(
     let api_file = std.path.join(src_dir, "api.lisp")
     let auth_file = std.path.join(src_dir, "auth.lisp")
     let cache_file = std.path.join(src_dir, "cache.lisp")
-    let fact_file = std.path.join(facts_dir, "project.jsonl")
+    let fact_file = project_facts_path(work_dir)
+    let index_cache_file = project_code_index_path(work_dir)
 
     std.sys.write_text(api_file, api_code)?
     std.sys.write_text(auth_file, auth_code)?
     std.sys.write_text(cache_file, cache_code)?
 
-    // 1. Run Layer 1 indexer over workspace
+    // 1. Run Layer 1 indexer over workspace and cache under XDG cache dir
     let code_facts = index_workspace(work_dir)?
+    std.sys.write_text(index_cache_file, std.text.join(code_facts, "\n"))?
 
     // 2. Seed Layer 2 invariant attached to `api/handler` (2 hops above `cache/put`)
     let api_hash = content_hash(api_code)
