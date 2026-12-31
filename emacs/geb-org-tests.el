@@ -1,0 +1,54 @@
+;;; geb-org-tests.el --- ERT tests for geb-org.el -*- lexical-binding: t; -*-
+
+(require 'ert)
+(require 'geb-org)
+
+(ert-deftest geb-org-insert-and-extract-plan ()
+  "Inserting a WAITING transaction subtree and extracting its JSON block round-trips."
+  (with-temp-buffer
+    (org-mode)
+    (geb-org-insert-transaction
+     "Update flake.lock"
+     "plan-42"
+     "/tmp/demo"
+     '("ReadFS" "WriteFS" "Approval" "Observe")
+     "{\"steps\":[{\"kind\":\"read_file\",\"out_ev\":\"ev1\",\"path\":\"flake.nix\"}]}")
+    (goto-char (point-min))
+    (should (string-match-p "^\\* WAITING Update flake\\.lock :geb:" (buffer-string)))
+    (should (equal (geb-org-extract-plan-at-point)
+                   "{\"steps\":[{\"kind\":\"read_file\",\"out_ev\":\"ev1\",\"path\":\"flake.nix\"}]}"))))
+
+(ert-deftest geb-org-format-knowledge-renders-sections ()
+  "Knowledge formatter renders Active, Stale, and Disputed sections cleanly."
+  (let* ((sample '((repo_slug . "geb-123")
+                   (worktree_slug . "geb-wt-456")
+                   (head_sha . "abc123")
+                   (active . ((results . (((id . "inv-1")
+                                           (subject . "auth/refresh")
+                                           (claim . "Hold session lock"))))))
+                   (stale . ((results . nil)))
+                   (disputed . ((results . (((assumption_id . "inv-2")
+                                             (plan_id . "plan-9")
+                                             (expected . "exit 0")
+                                             (actual . "exit 1"))))))))
+         (org-text (geb-org-format-knowledge-org sample)))
+    (should (string-match-p "\\* Active Invariants (1)" org-text))
+    (should (string-match-p "Hold session lock" org-text))
+    (should (string-match-p "\\* Stale Invariants (0)" org-text))
+    (should (string-match-p "\\* Disputed Assumptions (1)" org-text))
+    (should (string-match-p "plan=plan-9" org-text))))
+
+(ert-deftest geb-org-reject-marks-canceled ()
+  "Rejecting a WAITING transaction marks it CANCELED and logs the reason."
+  (with-temp-buffer
+    (org-mode)
+    (let ((org-todo-keywords '((sequence "WAITING" "DONE" "CANCELED"))))
+      (org-set-regexps-and-options)
+      (geb-org-insert-transaction "Risky deploy" "p-9" "/tmp/demo" '("Approval") "{\"steps\":[]}")
+      (goto-char (point-min))
+      (geb-org-reject-at-point "inference is busy on dgx-spark")
+      (should (string-match-p "^\\* CANCELED Risky deploy" (buffer-string)))
+      (should (string-match-p "inference is busy on dgx-spark" (buffer-string))))))
+
+(provide 'geb-org-tests)
+;;; geb-org-tests.el ends here

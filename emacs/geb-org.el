@@ -1,0 +1,190 @@
+;;; geb-org.el --- Org-mode control plane for the geb Strange Loop agent -*- lexical-binding: t; -*-
+
+;;; Commentary:
+;; Thin `lispm-agent`-style Emacs / Org-mode interface to `geb-runtime` (Blood)
+;; and `geb-kernel` (Lean 4):
+;; - Renders proposed `with_transaction` plans as editable Org `WAITING` subtrees.
+;; - `geb-org-approve-at-point` gates the (possibly user-edited) JSON plan through
+;;   Lean 4 `check_plan`, executes it in Blood, and logs the outcome in Org.
+;; - `geb-org-reject-at-point` cancels the subtree without running any effect.
+;; - `geb-org-knowledge` renders a live Org buffer of Active, Stale, and Disputed
+;;   Datalog facts for the current worktree.
+
+;;; Code:
+
+(require 'org)
+(require 'json)
+(require 'subr-x)
+
+(defgroup geb-org nil
+  "Org-mode control plane for geb."
+  :group 'tools)
+
+(defcustom geb-org-runtime-bin "geb-runtime"
+  "Path to the compiled Blood `geb-runtime` executable."
+  :type 'string
+  :group 'geb-org)
+
+(defcustom geb-org-kernel-bin "geb-kernel"
+  "Path to the compiled Lean 4 `geb-kernel` executable."
+  :type 'string
+  :group 'geb-org)
+
+(defun geb-org-insert-transaction (title plan-id work-dir effects steps-json)
+  "Insert a `WAITING` Org subtree for a proposed `geb` transaction.
+TITLE is the heading text, PLAN-ID the identifier, WORK-DIR the workspace root,
+EFFECTS a list of effect names, and STEPS-JSON the JSON plan payload."
+  (interactive
+   (list
+    (read-string "Transaction title: ")
+    (read-string "Plan ID: " "plan-1")
+    (read-directory-name "Work directory: " default-directory)
+    '("ReadFS" "WriteFS" "FactWrite" "Approval" "Observe")
+    "{\"steps\": []}"))
+  (unless (bolp) (insert "\n"))
+  (insert (format "* WAITING %s :geb:\n" title))
+  (insert ":PROPERTIES:\n")
+  (insert (format ":GEB_PLAN_ID: %s\n" plan-id))
+  (insert (format ":GEB_WORK_DIR: %s\n" (expand-file-name work-dir)))
+  (insert (format ":GEB_EFFECTS: %s\n" (string-join effects " ")))
+  (insert ":END:\n\n")
+  (insert "#+begin_src json :geb-plan\n")
+  (insert (string-trim steps-json))
+  (insert "\n#+end_src\n"))
+
+(defun geb-org-extract-plan-at-point ()
+  "Extract the JSON string from the `#+begin_src json` block in the current Org subtree."
+  (save-excursion
+    (org-back-to-heading t)
+    (let ((end (save-excursion (org-end-of-subtree t t))))
+      (if (re-search-forward "^[ \t]*#\\+begin_src[ \t]+json[^\n]*\n" end t)
+          (let ((body-start (point)))
+            (if (re-search-forward "^[ \t]*#\\+end_src" end t)
+                (string-trim (buffer-substring-no-properties body-start (match-beginning 0)))
+              (error "geb-org: Unterminated #+begin_src json block")))
+        (error "geb-org: No #+begin_src json block found in current Org subtree")))))
+
+(defun geb-org--call-runtime (&rest args)
+  "Invoke `geb-org-runtime-bin` with ARGS and return stdout as a string."
+  (with-temp-buffer
+    (let ((exit-code (apply #'call-process geb-org-runtime-bin nil t nil args)))
+      (if (= exit-code 0)
+          (buffer-string)
+        (error "geb-runtime exited %d: %s" exit-code (buffer-string))))))
+
+(defun geb-org--append-subtree-log (heading body)
+  "Append a child Org entry HEADING with BODY at the end of the current subtree."
+  (save-excursion
+    (org-back-to-heading t)
+    (let ((level (org-current-level)))
+      (org-end-of-subtree t t)
+      (unless (bolp) (insert "\n"))
+      (insert (format "%s %s\n%s\n" (make-string (1+ level) ?*) heading body)))))
+
+(defun geb-org-approve-at-point ()
+  "Approve and execute the `geb` plan in the current Org subtree.
+The JSON block is checked by Lean 4 `geb-kernel` before Blood executes anything."
+  (interactive)
+  (let* ((plan-json (geb-org-extract-plan-at-point))
+         (work-dir (or (org-entry-get nil "GEB_WORK_DIR" t) default-directory))
+         (tmp (make-temp-file "geb-plan-" nil ".json")))
+    (unwind-protect
+        (progn
+          (with-temp-file tmp (insert plan-json))
+          (let* ((raw (geb-org--call-runtime "exec-plan" geb-org-kernel-bin work-dir tmp))
+                 (parsed (json-parse-string raw :object-type 'alist :array-type 'list))
+                 (ok (eq (alist-get 'ok parsed) t))
+                 (rolled-back (eq (alist-get 'rolled_back parsed) t))
+                 (summary (alist-get 'summary parsed))
+                 (err-obj (alist-get 'error parsed)))
+            (cond
+             (ok
+              (org-todo "DONE")
+              (geb-org--append-subtree-log
+               "Execution Confirmed"
+               (format "- Summary: %s\n- Overlay: %s"
+                       (or summary "ok")
+                       (or (alist-get 'overlay_path parsed) ""))))
+             (err-obj
+              (geb-org--append-subtree-log
+               "Lean 4 TypeError (Not Executed)"
+               (format "#+begin_src json\n%s\n#+end_src" (string-trim raw))))
+             (t
+              (geb-org--append-subtree-log
+               (if rolled-back "Rolled Back" "Execution Failed")
+               (format "- Summary: %s\n- Overlay: %s"
+                       (or summary "failed")
+                       (or (alist-get 'overlay_path parsed) "")))))
+            parsed))
+      (when (file-exists-p tmp)
+        (delete-file tmp)))))
+
+(defun geb-org-reject-at-point (&optional reason)
+  "Reject the `WAITING` `geb` plan at point without executing any effect."
+  (interactive (list (read-string "Rejection reason: " "rejected by user")))
+  (org-back-to-heading t)
+  (org-todo "CANCELED")
+  (geb-org--append-subtree-log
+   "Rejected"
+   (format "- Reason: %s" (or reason "rejected by user"))))
+
+(defun geb-org-format-knowledge-org (data)
+  "Format parsed `geb-runtime knowledge` alist DATA into an Org-mode document."
+  (let* ((repo (or (alist-get 'repo_slug data) "unknown"))
+         (wt (or (alist-get 'worktree_slug data) "unknown"))
+         (head (or (alist-get 'head_sha data) "unknown"))
+         (active (alist-get 'results (alist-get 'active data)))
+         (stale (alist-get 'results (alist-get 'stale data)))
+         (disputed (alist-get 'results (alist-get 'disputed data))))
+    (with-temp-buffer
+      (insert (format "#+TITLE: geb Knowledge (%s)\n" repo))
+      (insert (format "#+SUBTITLE: worktree=%s head=%s\n\n" wt head))
+      (insert (format "* Active Invariants (%d)\n" (length active)))
+      (if (null active)
+          (insert "  (none)\n")
+        (dolist (row active)
+          (insert (format "- [%s] *%s*: %s\n"
+                          (alist-get 'id row)
+                          (alist-get 'subject row)
+                          (alist-get 'claim row)))))
+      (insert (format "\n* Stale Invariants (%d)\n" (length stale)))
+      (if (null stale)
+          (insert "  (none)\n")
+        (dolist (row stale)
+          (insert (format "- [%s] *%s* (%s): %s (hash %s -> %s)\n"
+                          (alist-get 'id row)
+                          (alist-get 'subject row)
+                          (alist-get 'path row)
+                          (alist-get 'claim row)
+                          (alist-get 'old_sha row)
+                          (alist-get 'cur_sha row)))))
+      (insert (format "\n* Disputed Assumptions (%d)\n" (length disputed)))
+      (if (null disputed)
+          (insert "  (none)\n")
+        (dolist (row disputed)
+          (insert (format "- [%s] plan=%s expected=%s actual=%s\n"
+                          (alist-get 'assumption_id row)
+                          (alist-get 'plan_id row)
+                          (alist-get 'expected row)
+                          (alist-get 'actual row)))))
+      (buffer-string))))
+
+(defun geb-org-knowledge (&optional work-dir)
+  "Display a live Org-mode buffer of Datalog facts for WORK-DIR."
+  (interactive (list (read-directory-name "Work directory: " default-directory)))
+  (let* ((dir (expand-file-name (or work-dir default-directory)))
+         (raw (geb-org--call-runtime "knowledge" geb-org-kernel-bin dir))
+         (data (json-parse-string raw :object-type 'alist :array-type 'list))
+         (doc (geb-org-format-knowledge-org data))
+         (buf (get-buffer-create "*geb-knowledge*")))
+    (with-current-buffer buf
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (insert doc)
+        (org-mode)
+        (goto-char (point-min)))
+      (setq buffer-read-only t))
+    (pop-to-buffer buf)))
+
+(provide 'geb-org)
+;;; geb-org.el ends here

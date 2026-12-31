@@ -15,6 +15,15 @@ Most LLM agent harnesses are untyped imperative environments where a model emits
 - **Blood (`runtime/`):** Fast native effectful runtime — real-world handlers with `needs { ... }`, `fails { ... }`, and `provide { ... }` for dry-run/sandboxed execution, XDG + `git worktree` stacked storage, structured concurrency for observation probes, and `with-transaction` rollback orchestration.
 - **Emacs / Org-mode (`emacs/`):** Human-in-the-loop control plane for inspecting plans, editing expectations, and approving `WAITING` transactions.
 
+### Universal Effect Lattice & Beyond-Coding Domains
+While Slices 1–4 focus on code and infrastructure, the `geb` Strange Loop generalizes to **any domain with real-world facts, constraints, and irreversible actions** (e.g., NixOS host deploys in `nix-home` with zero git changes, PC hardware builds, or vacation planning):
+- **`Observe`** — read-only inspection (files, web/MCP, SSH, HTTP probes); mints hash- or timestamp-backed `Evidence`.
+- **`FactRead` / `FactWrite`** — query and revise beliefs in Datalog (hash-based staleness for code; TTL-based staleness for prices, stock, and host state).
+- **`Approval`** — human Org-mode `WAITING` gate minting an affine `Approved` token.
+- **`ReversibleAct`** — must produce a linear `UndoHandle` (file backup, NixOS generation rollback, or compensating cancel API).
+- **`IrreversibleAct`** — explicitly marked (spending money, non-refundable bookings, destructive ops); always requires explicit human `Approval`.
+- **Named Spaces:** Non-git tasks store facts under `$XDG_DATA_HOME/geb/spaces/<name>/facts.jsonl` alongside an Org-mode document.
+
 ### Key Requirement: Glean-Style `git worktree` Stacked Databases
 Parallel agents and branches operate in separate `git worktree`s without duplicating indexes or corrupting each other's beliefs:
 - **Shared Base Code Index (Layer 1a):** Immutable `commits/<head-sha>/code-index.jsonl` under `$XDG_CACHE_HOME/geb/repos/<repo-slug>/` (keyed by `git rev-parse --git-common-dir`), reused across every worktree on the same `HEAD`.

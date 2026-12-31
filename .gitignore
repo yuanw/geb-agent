@@ -3,3 +3,4 @@
 .blood/
 result
 result-*
+*.elc
