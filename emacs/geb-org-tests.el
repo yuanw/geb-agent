@@ -64,5 +64,18 @@
       (should (string-match-p ":GEB_EFFECTS: ReadFS Approval WriteFS" (buffer-string)))
       (should (string-match-p "\"kind\": \"read_file\"" (geb-org-extract-plan-at-point))))))
 
+(ert-deftest geb-org-collect-context-skips-ignore-tag ()
+  "Collecting Org session context includes normal turns and excludes :ignore: subtrees."
+  (with-temp-buffer
+    (org-mode)
+    (insert "#+TITLE: geb session\n\n")
+    (insert "* DONE First turn :geb:\n** Execution Confirmed\nAnswer 1\n\n")
+    (insert "* DONE Private note :ignore:\nSecret should not be sent\n\n")
+    (insert "* DONE Second turn :geb:\nAnswer 2\n")
+    (let ((ctx (geb-org-collect-context)))
+      (should (string-match-p "First turn" ctx))
+      (should (string-match-p "Second turn" ctx))
+      (should-not (string-match-p "Secret should not be sent" ctx)))))
+
 (provide 'geb-org-tests)
 ;;; geb-org-tests.el ends here

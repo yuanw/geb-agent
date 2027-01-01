@@ -51,6 +51,7 @@
 (defvar geb-org-mode-map
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "C-c g p") #'geb-org-prompt)
+    (define-key map (kbd "C-c g c") #'geb-org-continue)
     (define-key map (kbd "C-c g a") #'geb-org-approve-at-point)
     (define-key map (kbd "C-c g r") #'geb-org-reject-at-point)
     (define-key map (kbd "C-c g k") #'geb-org-knowledge)
@@ -116,8 +117,26 @@ EFFECTS a list of effect names, and STEPS-JSON the JSON plan payload."
   :type 'boolean
   :group 'geb-org)
 
+(defun geb-org-collect-context ()
+  "Collect top-level Org subtrees in the current buffer as conversation context,
+skipping any subtree tagged `:ignore:` (just like `lispm-agent`)."
+  (if (not (derived-mode-p 'org-mode))
+      ""
+    (let ((chunks nil))
+      (save-excursion
+        (goto-char (point-min))
+        (while (re-search-forward "^\\* " nil t)
+          (let* ((start (match-beginning 0))
+                 (tags (org-get-tags nil t))
+                 (end (save-excursion (org-end-of-subtree t t))))
+            (unless (member "ignore" tags)
+              (push (string-trim (buffer-substring-no-properties start end)) chunks))
+            (goto-char end))))
+      (string-join (nreverse chunks) "\n\n"))))
+
 (defun geb-org-prompt (prompt &optional work-dir)
   "Prompt the local LLM via `geb-runtime plan` and insert a Lean-4-checked `WAITING` subtree.
+Includes non-`:ignore:` turns from the current Org session buffer as multi-turn context.
 Opens the dedicated `geb-org-session` buffer if not already in one.
 No side effects are executed until you run `geb-org-approve-at-point`."
   (interactive
@@ -126,28 +145,51 @@ No side effects are executed until you run `geb-org-approve-at-point`."
     (or geb-org-work-dir
         (read-directory-name "Work directory: " default-directory))))
   (let* ((dir (expand-file-name (or work-dir geb-org-work-dir default-directory)))
-         (raw (geb-org--call-runtime
-               "plan" geb-org-kernel-bin dir prompt
-               geb-org-llm-base-url geb-org-llm-model))
-         (parsed (json-parse-string raw :object-type 'alist :array-type 'list))
-         (ok (eq (alist-get 'ok parsed) t)))
-    (unless ok
-      (error "geb-org-prompt failed: %s" (or (alist-get 'error parsed) raw)))
-    (unless geb-org-mode
-      (geb-org-session dir))
-    (goto-char (point-max))
-    (let* ((effects (alist-get 'inferred_effects parsed))
-           (steps-obj `((steps . ,(vconcat (alist-get 'steps parsed)))))
-           (pretty-json
-            (with-temp-buffer
-              (insert (json-encode steps-obj))
-              (json-pretty-print-buffer)
-              (buffer-string)))
-           (plan-id (format "plan-%s" (format-time-string "%Y%m%d-%H%M%S"))))
-      (geb-org-insert-transaction prompt plan-id dir effects pretty-json)
-      (when (buffer-file-name) (save-buffer))
-      (message "geb: inserted Lean-4-verified WAITING plan (effects: %s)"
-               (string-join effects " ")))))
+         (buf (if geb-org-mode (current-buffer) (geb-org-session dir)))
+         (history (with-current-buffer buf (geb-org-collect-context)))
+         (hist-file (when (not (string-empty-p history))
+                      (make-temp-file "geb-history-" nil ".org"))))
+    (unwind-protect
+        (progn
+          (when hist-file
+            (with-temp-file hist-file (insert history)))
+          (let* ((raw (if hist-file
+                          (geb-org--call-runtime
+                           "plan" geb-org-kernel-bin dir prompt
+                           geb-org-llm-base-url geb-org-llm-model hist-file)
+                        (geb-org--call-runtime
+                         "plan" geb-org-kernel-bin dir prompt
+                         geb-org-llm-base-url geb-org-llm-model)))
+                 (parsed (json-parse-string raw :object-type 'alist :array-type 'list))
+                 (ok (eq (alist-get 'ok parsed) t)))
+            (unless ok
+              (error "geb-org-prompt failed: %s" (or (alist-get 'error parsed) raw)))
+            (with-current-buffer buf
+              (goto-char (point-max))
+              (let* ((effects (alist-get 'inferred_effects parsed))
+                     (steps-obj `((steps . ,(vconcat (alist-get 'steps parsed)))))
+                     (pretty-json
+                      (with-temp-buffer
+                        (insert (json-encode steps-obj))
+                        (json-pretty-print-buffer)
+                        (buffer-string)))
+                     (plan-id (format "plan-%s" (format-time-string "%Y%m%d-%H%M%S"))))
+                (geb-org-insert-transaction prompt plan-id dir effects pretty-json)
+                (when (buffer-file-name) (save-buffer))
+                (message "geb: inserted Lean-4-verified WAITING plan (effects: %s)"
+                         (string-join effects " "))))))
+      (when (and hist-file (file-exists-p hist-file))
+        (delete-file hist-file)))))
+
+(defun geb-org-continue (&optional followup)
+  "Continue multi-turn from the current Org session (e.g. after a rollback or answer).
+Feeds all non-`:ignore:` turns + Lean 4 `disputed_assumptions` into the next `WAITING` plan."
+  (interactive
+   (list (read-string "Follow-up (empty to auto-continue/revise): ")))
+  (let ((prompt (if (and followup (not (string-empty-p (string-trim followup))))
+                    followup
+                  "Continue from the previous turn: address any rollback/disputed assumptions or take the next step.")))
+    (geb-org-prompt prompt (or (org-entry-get nil "GEB_WORK_DIR" t) geb-org-work-dir default-directory))))
 
 (defun geb-org-extract-plan-at-point ()
   "Extract the JSON string from the `#+begin_src json` block in the current Org subtree."

@@ -319,15 +319,17 @@ pub fn run_agent_task(
     trace
 }
 
-/// Draft-only planner for Emacs (`M-x geb-org-prompt`):
-/// Projects worktree Datalog context -> prompts local LLM -> gates through Lean 4 `check_plan`
-/// (with up to 3 self-repair turns) -> returns verified plan JSON WITHOUT executing any mutation.
+/// Draft-only planner for Emacs (`M-x geb-org-prompt` / `geb-org-continue`):
+/// Projects worktree Datalog context + optional Org session transcript -> prompts local LLM ->
+/// gates through Lean 4 `check_plan` (up to 3 self-repair turns) -> returns verified plan JSON
+/// WITHOUT executing any mutation.
 pub fn run_plan_json(
     kernel_bin: str,
     work_dir: str,
     goal: str,
     base_url: str,
     model: str,
+    history_file: str,
 ) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Process }
     fails { std.sys.IoError, std.Malformed, std.json.Bad }
@@ -345,16 +347,34 @@ pub fn run_plan_json(
         rpc_apply_delta("worktreeOverlay", wt_facts),
         rpc_query("active_invariants", ""),
         rpc_query("stale_invariants", ""),
+        rpc_query("disputed_assumptions", ""),
     ])?
     let active_json = if init_resps.len() >= 5 { init_resps[4].clone() } else { "{}" }
     let stale_json = if init_resps.len() >= 6 { init_resps[5].clone() } else { "{}" }
+    let disputed_json = if init_resps.len() >= 7 { init_resps[6].clone() } else { "{}" }
+
+    let history_block = if !history_file.is_empty() && std.sys.Fs.exists(history_file)? {
+        let raw_hist = std.sys.Fs.read_text(history_file)?.trim()
+        if raw_hist.is_empty() {
+            ""
+        } else {
+            let cap = if raw_hist.len() > 6000 {
+                raw_hist.floor_char_boundary(6000)
+            } else {
+                raw_hist.len()
+            }
+            "Prior Org session transcript:\n${raw_hist[0..cap]}\n\n"
+        }
+    } else {
+        ""
+    }
 
     let ws_entries = list_top_level_entries(work_dir)
     let messages: Vec<LlmMessage> = [
         LlmMessage { role: "system", content: task_system_prompt() },
         LlmMessage {
             role: "user",
-            content: "Workspace top-level entries: $ws_entries\nActive invariants: $active_json\nStale invariants: $stale_json\nGoal: $goal\nOnly reference files that exist in the workspace. Return ONLY `{\"steps\": [...]}`.",
+            content: "${history_block}Workspace top-level entries: $ws_entries\nActive invariants: $active_json\nStale invariants: $stale_json\nDisputed assumptions: $disputed_json\nGoal: $goal\nOnly reference files that exist in the workspace. Return ONLY `{\"steps\": [...]}`.",
         },
     ]
 
@@ -525,7 +545,8 @@ priv fn dispatch_main() needs { std.sys.Host } fails { std.sys.IoError, std.Malf
     } else if args.len() >= 4 && args[0] == "plan" {
         let base_url = if args.len() >= 5 { args[4].clone() } else { "http://dgx-spark.local:8888/v1" }
         let model = if args.len() >= 6 { args[5].clone() } else { "NemoChonk-Nano-Heretic" }
-        let report = run_plan_json(args[1], args[2], args[3], base_url, model)?
+        let history_file = if args.len() >= 7 { args[6].clone() } else { "" }
+        let report = run_plan_json(args[1], args[2], args[3], base_url, model, history_file)?
         std.sys.Stdio.write_out(report)?
     } else if args.len() >= 3 && args[0] == "knowledge" {
         let report = run_knowledge_json(args[1], args[2])?
