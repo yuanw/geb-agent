@@ -57,6 +57,7 @@
                "{\"ok\":true,\"worktree\":\"wt-1\",\"inferred_effects\":[\"ReadFS\",\"Approval\",\"WriteFS\"],\"steps\":[{\"kind\":\"read_file\",\"out_ev\":\"ev1\",\"path\":\"flake.nix\"}]}")))
     (with-temp-buffer
       (org-mode)
+      (geb-org-mode 1)
       (geb-org-prompt "Update flake.lock" "/tmp/demo")
       (goto-char (point-min))
       (should (string-match-p "^\\* WAITING Update flake\\.lock :geb:" (buffer-string)))

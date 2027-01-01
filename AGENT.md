@@ -26,22 +26,22 @@ See [PLAN.md](./PLAN.md) for the full project goal and vertical slice roadmap.
 - `runtime/` — **Blood** effectful runtime: real-world handlers (`Fs`, `Http`, `Process`, `Clock`), `with_transaction` executor with rollback stack, and dry-run testing via `provide`.
 - `emacs/` — *(Slice 4)* Thin `lispm-agent`-style Org-mode control plane.
 
-## XDG & Glean-Style `git worktree` Storage Layout (`runtime/paths.blood`)
+## Storage Layout (`~/.geb-agent`, `runtime/paths.blood`)
 
-`geb` follows the XDG Base Directory Specification (with `$GEB_HOME` as a single-root override for isolated runs/tests) and uses Glean's **stacked incremental database** model so multiple `git worktree`s share base indexes and promoted knowledge without colliding or polluting target repos:
+`geb` stores all persistent state under **`~/.geb-agent`** (overridable via `$GEB_HOME`, mirroring `~/.pi` and `~/.lispm`) using Glean's **stacked incremental database** model so multiple `git worktree`s share base indexes and promoted knowledge without colliding or polluting target repos:
 
-- **Identity (via `git rev-parse`):**
+- **Identity (via `git rev-parse`, formatted as `<dirname>-<8-char-hex>`):**
   - `repo_slug` from `--git-common-dir` (shared across main checkout and all worktrees)
   - `worktree_slug` from `--show-toplevel` (unique per worktree)
   - `head_sha` from `HEAD` (shared immutable Base DB key)
-- **Config** (`$XDG_CONFIG_HOME/geb` or `~/.config/geb`): provider config & custom rules.
-- **Data** (`$XDG_DATA_HOME/geb` or `~/.local/share/geb`):
-  - `repos/<repo-slug>/facts.jsonl` — Layer 2a shared promoted project knowledge (read by all worktrees).
-  - `repos/<repo-slug>/worktrees/<wt-slug>/overlay.jsonl` — Layer 2b worktree-local experiments, observations, and unpromoted facts.
-- **Cache** (`$XDG_CACHE_HOME/geb` or `~/.cache/geb`):
-  - `repos/<repo-slug>/commits/<head-sha>/code-index.jsonl` — Layer 1a immutable Base DB shared across all worktrees on the same `HEAD`.
-  - `repos/<repo-slug>/worktrees/<wt-slug>/dirty-index.jsonl` — Layer 1b incremental overlay for dirty/untracked files (shadows Layer 1a by `path` in Lean 4 `FactStore`).
-- **State** (`$XDG_STATE_HOME/geb` or `~/.local/state/geb`): session traces & suspended Org continuations.
+- **Config:** `~/.geb-agent/config/` (skills, `mcp.json`, custom rules).
+- **Data:**
+  - `~/.geb-agent/repos/<repo-slug>/facts.jsonl` — Layer 2a shared promoted project knowledge.
+  - `~/.geb-agent/repos/<repo-slug>/worktrees/<wt-slug>/overlay.jsonl` — Layer 2b worktree-local experiments, observations, and unpromoted facts.
+- **Cache:**
+  - `~/.geb-agent/cache/repos/<repo-slug>/commits/<head-sha>/code-index.jsonl` — Layer 1a immutable Base DB shared across all worktrees on the same `HEAD`.
+  - `~/.geb-agent/cache/repos/<repo-slug>/worktrees/<wt-slug>/dirty-index.jsonl` — Layer 1b incremental overlay for dirty/untracked files.
+- **Sessions:** `~/.geb-agent/sessions/<name>.org` — dedicated `lispm-agent`-style Org-mode session files.
 
 ## Architectural Invariants
 

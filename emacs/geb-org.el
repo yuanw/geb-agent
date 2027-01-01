@@ -40,10 +40,54 @@
   :type 'string
   :group 'geb-org)
 
-(defcustom geb-org-debug t
-  "When non-nil, log every `geb-runtime` invocation, stdout, and stderr to `*geb-debug*`."
-  :type 'boolean
+(defcustom geb-org-home (expand-file-name "~/.geb-agent")
+  "Root directory for `geb` sessions, facts, and cache (mirrors `$GEB_HOME`)."
+  :type 'directory
   :group 'geb-org)
+
+(defvar-local geb-org-work-dir nil
+  "Workspace directory associated with the current `geb` session buffer.")
+
+(defvar geb-org-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "C-c g p") #'geb-org-prompt)
+    (define-key map (kbd "C-c g a") #'geb-org-approve-at-point)
+    (define-key map (kbd "C-c g r") #'geb-org-reject-at-point)
+    (define-key map (kbd "C-c g k") #'geb-org-knowledge)
+    (define-key map (kbd "C-c g i") #'geb-org-insert-transaction)
+    map)
+  "Keymap for `geb-org-mode`.")
+
+(define-minor-mode geb-org-mode
+  "Minor mode for dedicated `geb` Org-mode session buffers."
+  :lighter " geb"
+  :keymap geb-org-mode-map)
+
+(defun geb-org-session (&optional work-dir)
+  "Open or switch to the dedicated `lispm-agent`-style Org session buffer for WORK-DIR.
+Sessions are persisted under `geb-org-home`/sessions/<name>.org with
+`#+TODO: WAITING | DONE CANCELED` configured so TODO state transitions work cleanly."
+  (interactive (list (read-directory-name "geb session directory: " default-directory)))
+  (let* ((dir (expand-file-name (or work-dir default-directory)))
+         (clean (directory-file-name dir))
+         (leaf (file-name-nondirectory clean))
+         (sessions-dir (expand-file-name "sessions" geb-org-home))
+         (session-file (expand-file-name (format "%s.org" leaf) sessions-dir)))
+    (make-directory sessions-dir t)
+    (let ((buf (find-file-noselect session-file)))
+      (with-current-buffer buf
+        (when (= (buffer-size) 0)
+          (insert (format "#+TITLE: geb session: %s\n" leaf))
+          (insert "#+TODO: WAITING | DONE CANCELED\n")
+          (insert (format "#+PROPERTY: GEB_WORK_DIR %s\n\n" dir))
+          (save-buffer))
+        (org-mode)
+        (org-set-regexps-and-options)
+        (setq-local geb-org-work-dir dir)
+        (geb-org-mode 1)
+        (goto-char (point-max)))
+      (pop-to-buffer buf)
+      buf)))
 
 (defun geb-org-insert-transaction (title plan-id work-dir effects steps-json)
   "Insert a `WAITING` Org subtree for a proposed `geb` transaction.
@@ -67,14 +111,21 @@ EFFECTS a list of effect names, and STEPS-JSON the JSON plan payload."
   (insert (string-trim steps-json))
   (insert "\n#+end_src\n"))
 
+(defcustom geb-org-debug t
+  "When non-nil, log every `geb-runtime` invocation, stdout, and stderr to `*geb-debug*`."
+  :type 'boolean
+  :group 'geb-org)
+
 (defun geb-org-prompt (prompt &optional work-dir)
   "Prompt the local LLM via `geb-runtime plan` and insert a Lean-4-checked `WAITING` subtree.
+Opens the dedicated `geb-org-session` buffer if not already in one.
 No side effects are executed until you run `geb-org-approve-at-point`."
   (interactive
    (list
     (read-string "geb prompt: ")
-    (read-directory-name "Work directory: " default-directory)))
-  (let* ((dir (expand-file-name (or work-dir default-directory)))
+    (or geb-org-work-dir
+        (read-directory-name "Work directory: " default-directory))))
+  (let* ((dir (expand-file-name (or work-dir geb-org-work-dir default-directory)))
          (raw (geb-org--call-runtime
                "plan" geb-org-kernel-bin dir prompt
                geb-org-llm-base-url geb-org-llm-model))
@@ -82,6 +133,9 @@ No side effects are executed until you run `geb-org-approve-at-point`."
          (ok (eq (alist-get 'ok parsed) t)))
     (unless ok
       (error "geb-org-prompt failed: %s" (or (alist-get 'error parsed) raw)))
+    (unless geb-org-mode
+      (geb-org-session dir))
+    (goto-char (point-max))
     (let* ((effects (alist-get 'inferred_effects parsed))
            (steps-obj `((steps . ,(vconcat (alist-get 'steps parsed)))))
            (pretty-json
@@ -91,6 +145,7 @@ No side effects are executed until you run `geb-org-approve-at-point`."
               (buffer-string)))
            (plan-id (format "plan-%s" (format-time-string "%Y%m%d-%H%M%S"))))
       (geb-org-insert-transaction prompt plan-id dir effects pretty-json)
+      (when (buffer-file-name) (save-buffer))
       (message "geb: inserted Lean-4-verified WAITING plan (effects: %s)"
                (string-join effects " ")))))
 
@@ -158,25 +213,38 @@ Logs full output to `*geb-debug*` when `geb-org-debug` is non-nil."
 The JSON block is checked by Lean 4 `geb-kernel` before Blood executes anything."
   (interactive)
   (let* ((plan-json (geb-org-extract-plan-at-point))
-         (work-dir (or (org-entry-get nil "GEB_WORK_DIR" t) default-directory))
+         (goal (save-excursion
+                 (org-back-to-heading t)
+                 (org-get-heading t t t t)))
+         (work-dir (or (org-entry-get nil "GEB_WORK_DIR" t) geb-org-work-dir default-directory))
          (tmp (make-temp-file "geb-plan-" nil ".json")))
     (unwind-protect
         (progn
           (with-temp-file tmp (insert plan-json))
-          (let* ((raw (geb-org--call-runtime "exec-plan" geb-org-kernel-bin work-dir tmp))
+          (let* ((raw (geb-org--call-runtime
+                       "exec-plan" geb-org-kernel-bin work-dir tmp
+                       (or goal "") geb-org-llm-base-url geb-org-llm-model))
                  (parsed (json-parse-string raw :object-type 'alist :array-type 'list))
                  (ok (eq (alist-get 'ok parsed) t))
                  (rolled-back (eq (alist-get 'rolled_back parsed) t))
                  (summary (alist-get 'summary parsed))
+                 (answer (alist-get 'answer parsed))
                  (err-obj (alist-get 'error parsed)))
             (cond
              (ok
-              (org-todo "DONE")
+              (save-excursion
+                (org-back-to-heading t)
+                (if (looking-at "^\\(\\*+ \\)WAITING ")
+                    (replace-match "\\1DONE ")
+                  (org-todo "DONE")))
               (geb-org--append-subtree-log
                "Execution Confirmed"
-               (format "- Summary: %s\n- Overlay: %s"
-                       (or summary "ok")
-                       (or (alist-get 'overlay_path parsed) ""))))
+               (concat
+                (format "- Summary: %s\n- Overlay: %s"
+                        (or summary "ok")
+                        (or (alist-get 'overlay_path parsed) ""))
+                (when (and answer (not (string-empty-p (string-trim answer))))
+                  (format "\n\n%s" (string-trim answer))))))
              (err-obj
               (geb-org--append-subtree-log
                "Lean 4 TypeError (Not Executed)"
@@ -187,6 +255,7 @@ The JSON block is checked by Lean 4 `geb-kernel` before Blood executes anything.
                (format "- Summary: %s\n- Overlay: %s"
                        (or summary "failed")
                        (or (alist-get 'overlay_path parsed) "")))))
+            (when (buffer-file-name) (save-buffer))
             parsed))
       (when (file-exists-p tmp)
         (delete-file tmp)))))

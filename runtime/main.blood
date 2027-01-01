@@ -425,8 +425,16 @@ pub fn run_knowledge_json(kernel_bin: str, work_dir: str) -> str
 }
 
 /// Gate a plan JSON file through Lean 4 `check_plan`, execute via `execute_checked_plan_json`,
-/// persist facts to the XDG worktree overlay, and return a structured JSON result for Emacs.
-pub fn run_exec_plan_file(kernel_bin: str, work_dir: str, plan_file: str) -> str
+/// persist facts to the worktree overlay, and optionally synthesize a grounded answer from
+/// observed files when `goal` is non-empty.
+pub fn run_exec_plan_file(
+    kernel_bin: str,
+    work_dir: str,
+    plan_file: str,
+    goal: str,
+    base_url: str,
+    model: str,
+) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, std.json.Bad }
 {
@@ -459,12 +467,34 @@ pub fn run_exec_plan_file(kernel_bin: str, work_dir: str, plan_file: str) -> str
     let res = execute_checked_plan_json(work_dir, "org-plan", steps_compact, true, mut log)?
     persist_facts_jsonl(overlay_path, log.json_lines)?
 
+    let answer = if res.ok && !goal.is_empty() && !res.observed_text.is_empty() {
+        try {
+            call_local_llm(base_url, model, [
+                LlmMessage {
+                    role: "system",
+                    content: "You are `geb`. Answer concisely in plain Org-mode text grounded ONLY in the observed files below.",
+                },
+                LlmMessage {
+                    role: "user",
+                    content: "Question/Goal: $goal\n\nObserved files:\n${res.observed_text}",
+                },
+            ])?
+        } catch {
+            _ => ""
+        }
+    } else {
+        ""
+    }
+
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_bool("ok", res.ok)
     w.field_bool("rolled_back", res.rolled_back)
     w.field_str("summary", res.summary)
     w.field_str("overlay_path", overlay_path)
+    if !answer.is_empty() {
+        w.field_str("answer", answer)
+    }
     w.end_object()
     let body = w.finish()
     "$body\n"
@@ -501,7 +531,10 @@ priv fn dispatch_main() needs { std.sys.Host } fails { std.sys.IoError, std.Malf
         let report = run_knowledge_json(args[1], args[2])?
         std.sys.Stdio.write_out(report)?
     } else if args.len() >= 4 && args[0] == "exec-plan" {
-        let report = run_exec_plan_file(args[1], args[2], args[3])?
+        let goal = if args.len() >= 5 { args[4].clone() } else { "" }
+        let base_url = if args.len() >= 6 { args[5].clone() } else { "http://dgx-spark.local:8888/v1" }
+        let model = if args.len() >= 7 { args[6].clone() } else { "NemoChonk-Nano-Heretic" }
+        let report = run_exec_plan_file(args[1], args[2], args[3], goal, base_url, model)?
         std.sys.Stdio.write_out(report)?
     } else if args.len() >= 2 && args[0] == "worktree-info" {
         let id = resolve_git_identity(args[1])

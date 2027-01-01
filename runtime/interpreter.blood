@@ -33,6 +33,7 @@ pub struct PlanExecResult {
     pub ok: bool,
     pub rolled_back: bool,
     pub summary: str,
+    pub observed_text: str,
 }
 
 priv fn resolve_work_path(work_dir: str, rel_or_abs: str) -> str {
@@ -183,6 +184,7 @@ pub fn execute_checked_plan_json(
     let cur = std.json.Cursor.new(std.bytes.of_str(steps_json).view_of())
     let any_rolled_back = false
     let tx_count: u64 = 0
+    let observed_buf = ""
 
     while cur.next_elem()? is .Some(step) {
         let kind = step.field("kind")?.as_str()?
@@ -197,6 +199,14 @@ pub fn execute_checked_plan_json(
                 fact_log_push(mut log, json_world_file_evidence(ev_id, rel_path, hash))
                 env.read_paths.push(full_path)
                 env.ev_ids.insert(move out_ev, move ev_id)
+                let cap = if content.len() > 2000 {
+                    content.floor_char_boundary(2000)
+                } else {
+                    content.len()
+                }
+                observed_buf.push("--- file: $rel_path ---\n")
+                observed_buf.push(content[0..cap])
+                observed_buf.push("\n")
             }
             "assert_invariant" => {
                 let out_id = step.field("out_id")?.as_str()?
@@ -235,6 +245,7 @@ pub fn execute_checked_plan_json(
                         ok: false,
                         rolled_back: false,
                         summary: "suspended: approval required",
+                        observed_text: observed_buf,
                     }
                 }
                 let out_tok = step.field("out_tok")?.as_str()?
@@ -300,6 +311,7 @@ pub fn execute_checked_plan_json(
                         ok: false,
                         rolled_back: true,
                         summary: "rolled-back: $summary",
+                        observed_text: observed_buf,
                     }
                 }
             }
@@ -311,5 +323,6 @@ pub fn execute_checked_plan_json(
         ok: true,
         rolled_back: any_rolled_back,
         summary: "confirmed ($tx_count transaction(s))",
+        observed_text: observed_buf,
     }
 }
