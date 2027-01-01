@@ -402,9 +402,10 @@ pub fn run_knowledge_json(kernel_bin: str, work_dir: str) -> str
 /// Gate a plan JSON file through Lean 4 `check_plan`, execute via `execute_checked_plan_json`,
 /// persist facts to the XDG worktree overlay, and return a structured JSON result for Emacs.
 pub fn run_exec_plan_file(kernel_bin: str, work_dir: str, plan_file: str) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, std.json.Bad }
 {
+    std.sys.Stdio.eprintln("[geb-runtime] exec-plan kernel=$kernel_bin work_dir=$work_dir plan_file=$plan_file")
     let raw = std.sys.Fs.read_text(plan_file)?
     let trimmed = raw.trim()
     let steps_compact = if trimmed.starts_with("[") {
@@ -414,10 +415,12 @@ pub fn run_exec_plan_file(kernel_bin: str, work_dir: str, plan_file: str) -> str
         let raw_steps = std.text.from_utf8_slice(cur.field("steps")?.raw()?)?
         std.json.Value.parse(raw_steps)?.encode()
     }
+    std.sys.Stdio.eprintln("[geb-runtime] steps=$steps_compact")
 
     let check_req = "{\"op\":\"check_plan\",\"allowed\":[\"ReadFS\",\"WriteFS\",\"FactRead\",\"FactWrite\",\"Approval\",\"Observe\",\"McpRead\",\"McpWrite\"],\"steps\":$steps_compact}"
     let check_resps = kernel_rpc_batch(kernel_bin, [check_req])?
     let check_resp = if check_resps.len() > 0 { check_resps[0].clone() } else { "{\"ok\":false,\"error\":\"empty kernel response\"}" }
+    std.sys.Stdio.eprintln("[geb-runtime] lean_check=$check_resp")
     if !check_resp.contains("\"ok\":true") {
         return "$check_resp\n"
     }
@@ -425,6 +428,7 @@ pub fn run_exec_plan_file(kernel_bin: str, work_dir: str, plan_file: str) -> str
     let id = resolve_git_identity(work_dir)
     std.sys.Fs.make_dir_all(worktree_overlay_dir(id))?
     let overlay_path = worktree_overlay_facts_path(id)
+    std.sys.Stdio.eprintln("[geb-runtime] overlay_path=$overlay_path")
 
     let log = fact_log_new()
     let res = execute_checked_plan_json(work_dir, "org-plan", steps_compact, true, mut log)?
@@ -441,7 +445,7 @@ pub fn run_exec_plan_file(kernel_bin: str, work_dir: str, plan_file: str) -> str
     "$body\n"
 }
 
-pub fn main() needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+priv fn dispatch_main() needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let args = std.os.args()
     if args.len() >= 3 && args[0] == "demo" {
         let report = run_strange_loop_demo(args[1], args[2])?
@@ -480,5 +484,25 @@ pub fn main() needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std
         std.sys.Stdio.write_out(out)?
     } else {
         std.sys.Stdio.write_out(banner())?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    try {
+        dispatch_main()?
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("[geb-runtime] IoError: kind=${std.text.show(kind)} path='$path'")
+            1
+        }
+        std.Malformed { at } => {
+            std.sys.Stdio.eprintln("[geb-runtime] Malformed UTF-8 at byte $at")
+            1
+        }
+        bad => {
+            std.sys.Stdio.eprintln("[geb-runtime] JSON error: ${bad.format()}")
+            1
+        }
     }
 }

@@ -40,6 +40,11 @@
   :type 'string
   :group 'geb-org)
 
+(defcustom geb-org-debug t
+  "When non-nil, log every `geb-runtime` invocation, stdout, and stderr to `*geb-debug*`."
+  :type 'boolean
+  :group 'geb-org)
+
 (defun geb-org-insert-transaction (title plan-id work-dir effects steps-json)
   "Insert a `WAITING` Org subtree for a proposed `geb` transaction.
 TITLE is the heading text, PLAN-ID the identifier, WORK-DIR the workspace root,
@@ -101,13 +106,43 @@ No side effects are executed until you run `geb-org-approve-at-point`."
               (error "geb-org: Unterminated #+begin_src json block")))
         (error "geb-org: No #+begin_src json block found in current Org subtree")))))
 
+(defun geb-org--log-debug (cmd-args exit-code stdout stderr)
+  "Append a structured trace entry to `*geb-debug*` when `geb-org-debug` is non-nil."
+  (when geb-org-debug
+    (with-current-buffer (get-buffer-create "*geb-debug*")
+      (goto-char (point-max))
+      (insert (format "=== [%s] exit=%d ===\ncmd: %s %s\n"
+                      (format-time-string "%Y-%m-%d %H:%M:%S")
+                      exit-code
+                      geb-org-runtime-bin
+                      (mapconcat #'prin1-to-string cmd-args " ")))
+      (unless (string-empty-p (string-trim stderr))
+        (insert "--- stderr ---\n" stderr (if (string-suffix-p "\n" stderr) "" "\n")))
+      (unless (string-empty-p (string-trim stdout))
+        (insert "--- stdout ---\n" stdout (if (string-suffix-p "\n" stdout) "" "\n")))
+      (insert "\n"))))
+
 (defun geb-org--call-runtime (&rest args)
-  "Invoke `geb-org-runtime-bin` with ARGS and return stdout as a string."
-  (with-temp-buffer
-    (let ((exit-code (apply #'call-process geb-org-runtime-bin nil t nil args)))
-      (if (= exit-code 0)
-          (buffer-string)
-        (error "geb-runtime exited %d: %s" exit-code (buffer-string))))))
+  "Invoke `geb-org-runtime-bin` with ARGS, capturing stdout and stderr separately.
+Logs full output to `*geb-debug*` when `geb-org-debug` is non-nil."
+  (let ((err-file (make-temp-file "geb-stderr-")))
+    (unwind-protect
+        (with-temp-buffer
+          (let* ((exit-code (apply #'call-process geb-org-runtime-bin nil (list t err-file) nil args))
+                 (stdout (buffer-string))
+                 (stderr (if (file-exists-p err-file)
+                             (with-temp-buffer
+                               (insert-file-contents err-file)
+                               (buffer-string))
+                           "")))
+            (geb-org--log-debug args exit-code stdout stderr)
+            (if (= exit-code 0)
+                stdout
+              (error "geb-runtime exited %d (see *geb-debug*): %s"
+                     exit-code
+                     (string-trim (if (string-empty-p (string-trim stderr)) stdout stderr))))))
+      (when (file-exists-p err-file)
+        (delete-file err-file)))))
 
 (defun geb-org--append-subtree-log (heading body)
   "Append a child Org entry HEADING with BODY at the end of the current subtree."
