@@ -200,6 +200,29 @@ priv fn task_system_prompt() -> str {
     s
 }
 
+priv fn list_top_level_entries(work_dir: str) -> str
+    needs { std.sys.Fs }
+{
+    let names: Vec<str> = []
+    let _ = try {
+        let entries = std.sys.Fs.list(work_dir)?
+        for e in entries {
+            if e.name.starts_with(".") {
+                continue
+            }
+            match e.kind {
+                .Dir => names.push("${e.name}/")
+                _ => names.push(e.name.clone())
+            }
+        }
+        ()
+    } catch {
+        _ => ()
+    }
+    names.sort()
+    std.text.join(names, ", ")
+}
+
 /// General task runner: worktree context projection -> LLM plan -> Lean 4 check_plan ->
 /// Blood `execute_checked_plan_json` -> XDG worktree overlay persistence -> Strange Loop retry.
 pub fn run_agent_task(
@@ -234,11 +257,12 @@ pub fn run_agent_task(
 
     let trace = "=== geb task ===\nworktree=${id.worktree_slug} (repo=${id.repo_slug}, head=${id.head_sha})\ngoal=$goal\nactive_invariants=$active_json\nstale_invariants=$stale_json\n"
 
+    let ws_entries = list_top_level_entries(work_dir)
     let messages: Vec<LlmMessage> = [
         LlmMessage { role: "system", content: task_system_prompt() },
         LlmMessage {
             role: "user",
-            content: "Active invariants: $active_json\nStale invariants: $stale_json\nGoal: $goal\nReturn ONLY `{\"steps\": [...]}`.",
+            content: "Workspace top-level entries: $ws_entries\nActive invariants: $active_json\nStale invariants: $stale_json\nGoal: $goal\nOnly reference files that exist in the workspace. Return ONLY `{\"steps\": [...]}`.",
         },
     ]
 
@@ -325,11 +349,12 @@ pub fn run_plan_json(
     let active_json = if init_resps.len() >= 5 { init_resps[4].clone() } else { "{}" }
     let stale_json = if init_resps.len() >= 6 { init_resps[5].clone() } else { "{}" }
 
+    let ws_entries = list_top_level_entries(work_dir)
     let messages: Vec<LlmMessage> = [
         LlmMessage { role: "system", content: task_system_prompt() },
         LlmMessage {
             role: "user",
-            content: "Active invariants: $active_json\nStale invariants: $stale_json\nGoal: $goal\nReturn ONLY `{\"steps\": [...]}`.",
+            content: "Workspace top-level entries: $ws_entries\nActive invariants: $active_json\nStale invariants: $stale_json\nGoal: $goal\nOnly reference files that exist in the workspace. Return ONLY `{\"steps\": [...]}`.",
         },
     ]
 
